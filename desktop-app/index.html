@@ -434,6 +434,12 @@
                 <div id="chatView" class="min-h-0 flex-1 space-y-6 overflow-y-auto p-4 md:p-6">
                   <div id="messages" class="w-full"></div>
                 </div>
+                <!-- Top left of the conversation; offered once the reader scrolls up. -->
+                <button id="jumpStartBtn" class="jump-start" type="button" hidden>
+                  <span class="jump-start-icon" aria-hidden="true">↑</span>
+                  <span class="live-spinner jump-start-spin" aria-hidden="true"></span>
+                  <span id="jumpStartText">Jump to start</span>
+                </button>
                 <!-- Shown over the conversation while another chat is being read in. -->
                 <div id="chatLoading" class="chat-loading" role="status" aria-live="polite" hidden>
                   <span class="live-spinner chat-loading-spin" aria-hidden="true"></span>

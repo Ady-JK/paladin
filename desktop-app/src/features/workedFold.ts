@@ -12,11 +12,12 @@ const FOLD_CLASS = "worked-fold";
 
 // KEEP are what the agent produced on purpose: they stay in the open, in
 // their place, rather than hiding inside the fold.
-const KEEP = ".findings-card, .visual-card, .agent-q, .steer-bubble";
+const KEEP = ".findings-card, .visual-card, .agent-q, .steer-bubble, .generated-image";
 
-// Only decorations may follow the final reply. A trailing tool, thinking
-// block, notice or deliverable means the last text was still commentary.
-const AFTER_REPLY = ".agent-text, .session-link-card, .session-image-thumb, .hook-row";
+// Decorations and generated images may follow the final reply (image calls
+// can complete late). Other trailing work means the text was commentary.
+const AFTER_REPLY =
+  ".agent-text, .session-link-card, .session-links, .session-image-thumb, .generated-image, .hook-row";
 
 function hasText(node: Element): boolean {
   return node.classList.contains("agent-text") && (node.textContent ?? "").trim() !== "";

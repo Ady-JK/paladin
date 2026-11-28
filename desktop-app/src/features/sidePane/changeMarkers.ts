@@ -1,4 +1,3 @@
-import * as api from "../../core/api";
 import { $ } from "../../core/dom";
 import { escapeHtml } from "../../core/format";
 import type { ChangedFile, SessionChanges } from "../../core/types";
@@ -10,98 +9,19 @@ export type ChangeTotal = {
   files?: Record<string, { added: number; removed: number }>;
 };
 
-function countPatch(patch: string): ChangeTotal {
-  let added = 0;
-  let removed = 0;
-  for (const line of patch.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) added++;
-    else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+// turnTotal sums a turn's line counts, which arrive with the change list. A
+// file with none (a binary one) is left out of the sum and shows its status
+// instead. A turn with no counts at all reports unknown rather than a false
+// +0 -0.
+export function turnTotal(turn: SessionChanges["turns"][number]): ChangeTotal | null {
+  const total: ChangeTotal = { added: 0, removed: 0, files: {} };
+  for (const file of turn.files) {
+    if (file.added === undefined || file.removed === undefined) continue;
+    total.added += file.added;
+    total.removed += file.removed;
+    total.files![file.path] = { added: file.added, removed: file.removed };
   }
-  return { added, removed };
-}
-
-type CachedTotal = { signature: string; pending: Promise<ChangeTotal | null> };
-const changeTotals = new Map<string, Map<number, CachedTotal>>();
-
-export function clearChangeTotals(sessionIds: string[]): void {
-  for (const sessionId of sessionIds) changeTotals.delete(sessionId);
-}
-
-// dropLiveTotal forgets only the newest turn's counts. A settling tool can
-// change that turn's files without changing its file list (the cache key), but
-// it cannot touch finished turns: clearing every turn made each tool re-ask
-// the host for a diff of every file in the whole session.
-export function dropLiveTotal(sessionId: string): void {
-  const session = changeTotals.get(sessionId);
-  if (!session || session.size === 0) return;
-  session.delete(Math.max(...session.keys()));
-}
-
-// A turn's counts need one diff per file. Two at a time keeps a long list from
-// filling the host's per-session queue ahead of a diff the user just opened.
-const DIFF_LANES = 2;
-let freeLanes = DIFF_LANES;
-const laneWaiters: (() => void)[] = [];
-async function inLane<T>(work: () => Promise<T>): Promise<T> {
-  if (freeLanes === 0) await new Promise<void>((resolve) => laneWaiters.push(resolve));
-  else freeLanes--;
-  try {
-    return await work();
-  } finally {
-    const next = laneWaiters.shift();
-    if (next) next();
-    else freeLanes++;
-  }
-}
-
-export function retainChangeTotals(sessionId: string, turns: SessionChanges["turns"]): void {
-  const session = changeTotals.get(sessionId);
-  if (!session) return;
-  const retained = new Set(turns.map((turn) => turn.turn));
-  for (const turn of session.keys()) if (!retained.has(turn)) session.delete(turn);
-  if (session.size === 0) changeTotals.delete(sessionId);
-}
-
-export async function turnTotal(sessionId: string, turn: SessionChanges["turns"][number]): Promise<ChangeTotal | null> {
-  const signature = JSON.stringify([turn.files, turn.callIds]);
-  let session = changeTotals.get(sessionId);
-  if (!session) {
-    session = new Map();
-    changeTotals.set(sessionId, session);
-  }
-  const cached = session.get(turn.turn);
-  if (cached?.signature === signature) return cached.pending;
-  const entries = session;
-  const pending = (async (): Promise<ChangeTotal | null> => {
-    try {
-      // One file whose diff cannot be read (git refuses a path that already
-      // vanished, or the patch is cut off at the size cap) must not hide the
-      // counts of the rest: the card would drop every +x -y and fall back to
-      // status words, which is what a turn full of edits looked like.
-      const patches = await Promise.allSettled(
-        turn.files.map((file) => inLane(() => api.sessionDiff(sessionId, null, turn.turn, file.path))),
-      );
-      const total: ChangeTotal = { added: 0, removed: 0, files: {} };
-      for (const patch of patches) {
-        if (patch.status !== "fulfilled" || patch.value.truncated) continue;
-        const count = countPatch(patch.value.patch);
-        total.added += count.added;
-        total.removed += count.removed;
-        total.files![patch.value.path] = count;
-      }
-      // Nothing diffable at all: report unknown rather than a false +0 -0.
-      if (Object.keys(total.files!).length === 0) return null;
-      return total;
-    } catch {
-      return null;
-    }
-  })();
-  const entry = { signature, pending };
-  entries.set(turn.turn, entry);
-  void pending.then((total) => {
-    if (!total && entries.get(turn.turn) === entry) entries.delete(turn.turn);
-  });
-  return pending;
+  return Object.keys(total.files!).length ? total : null;
 }
 
 // paintedMarker remembers what a card currently shows. A refresh that

@@ -152,19 +152,11 @@ window.addEventListener("DOMContentLoaded", () => {
   $("#ideExplorerToggle").addEventListener("click", () => {
     void ensureIDE()
       .then(() => {
-        // Snapshot before dispatching: window.ts's ide-show-explorer
-        // listener closes the sessions drawer synchronously, so the
-        // explorer's handler cannot tell a switch from a plain open by
-        // reading the DOM after the fact. The detail carries the answer.
-        const switching =
-          document.querySelector("#sidebar") !== null &&
-          !document.querySelector("#sidebar")!.classList.contains("is-closed");
         window.dispatchEvent(
-          new CustomEvent(
+          new Event(
             $(".ide-explorer").classList.contains("is-closed")
               ? "paladin:ide-show-explorer"
               : "paladin:ide-toggle-explorer",
-            { detail: { switching } },
           ),
         );
       })

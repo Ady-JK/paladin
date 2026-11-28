@@ -1,8 +1,9 @@
-// turnView.ts renders one agent turn from its event stream. It works
-// whether or not its nodes are mounted, so a session that is not on
-// screen keeps building its transcript and shows it intact on return.
+// turnView.ts retains one turn's event state independently of its lazy
+// renderer. Hidden sessions advance without building DOM and catch up
+// when mounted.
 
-import { escapeHtml, renderMarkdown, renderText } from "../core/format";
+import { escapeHtml, renderMarkdown, renderText, tryParseJson } from "../core/format";
+import { TurnBuffer } from "../core/turnBuffer";
 import type {
   Approval,
   BudgetNotice,
@@ -46,6 +47,9 @@ import { createApprovalCard, focusApproval, paintApproval } from "./approvals";
 import { formatUsd } from "./usage";
 import { icon } from "../icons";
 import { thinkingLabel } from "./thinking";
+import { CodexWorkGroup } from "../adapters/codex/workGroup";
+import { createGeneratedImage, updateGeneratedImage } from "../adapters/codex/generatedImage";
+import { StreamingMarkdown } from "./streamingMarkdown";
 
 export interface TurnViewHooks {
   // visible reports whether this turn's session is on screen.
@@ -54,27 +58,112 @@ export interface TurnViewHooks {
   tool(tool: ToolInfo): void;
   // sessionId answers this turn's approval cards.
   sessionId: string;
+  harness?: string;
+  mounted?(): boolean;
 }
 
 const SEGMENT_CLASS = "md agent-text";
-// SEGMENT_PAINT_MS coalesces streamed deltas: markdown is re-parsed as a
-// whole, so a full pass per animation frame is wasted work (and much
-// worse for long replies). 50ms still reads as live text.
+// Coalesce changing-tail Markdown paints; 50ms still reads as live text.
 const SEGMENT_PAINT_MS = 50;
 
+// Own the event state independently of the mounted renderer. Hidden work is
+// reduced to a compact backlog; accessing the wrapper is an explicit mount.
 export class TurnView {
+  lastSeq = 0;
+  private renderer: TurnRenderer | null = null;
+  private readonly pending = new TurnBuffer();
+  private readonly toolState = new Map<string, ToolInfo>();
+  private completed: TurnInfo | null = null;
+
+  constructor(private readonly hooks: TurnViewHooks) {}
+
+  get wrapper(): HTMLElement {
+    this.renderer ??= new TurnRenderer({ ...this.hooks, tool: () => {} });
+    return this.renderer.wrapper;
+  }
+
+  canPaint(): boolean {
+    return (
+      !!this.renderer?.wrapper.isConnected && (this.hooks.mounted?.() ?? true) && document.visibilityState !== "hidden"
+    );
+  }
+
+  apply(ev: TurnEvent): boolean {
+    if (ev.seq && ev.seq <= this.lastSeq) return false;
+    if (ev.seq) this.lastSeq = ev.seq;
+    if (ev.tool) {
+      this.toolState.set(ev.tool.id, ev.tool);
+      this.hooks.tool(ev.tool);
+    }
+    this.pending.add(ev);
+    if (this.canPaint()) this.flush();
+    return true;
+  }
+
+  repaint(): void {
+    if (!this.canPaint()) return;
+    const renderer = this.renderer!;
+    this.flush();
+    if (this.completed) {
+      renderer.finish(this.completed);
+      this.completed = null;
+    }
+    renderer.repaint();
+  }
+
+  private flush(): void {
+    for (const event of this.pending.take()) this.renderer!.apply(event);
+  }
+
+  finish(turn: TurnInfo): string | null {
+    if (this.canPaint()) {
+      this.repaint();
+      return this.renderer!.finish(turn);
+    }
+    this.completed = turn;
+    return turn.error || null;
+  }
+
+  runningJobIDs(): string[] {
+    const ids: string[] = [];
+    for (const tool of this.toolState.values()) {
+      if (tool.name !== "shell" || tool.status === "running") continue;
+      const result = tryParseJson(tool.result);
+      if (result?.status === "running" && typeof result.job_id === "string") ids.push(result.job_id);
+    }
+    return ids;
+  }
+
+  jobFinished(jobIDs: readonly string[]): void {
+    const gone = new Set(jobIDs);
+    for (const [id, tool] of this.toolState) {
+      if (tool.name !== "shell") continue;
+      const result = tryParseJson(tool.result);
+      if (result?.status !== "running" || typeof result.job_id !== "string" || !gone.has(result.job_id)) continue;
+      const next = { ...tool, result: JSON.stringify({ ...result, status: "done", finished: true }) };
+      this.toolState.set(id, next);
+      this.pending.add({ event: "chat/tool", tool: next } as TurnEvent);
+    }
+    this.repaint();
+  }
+}
+
+class TurnRenderer {
   readonly wrapper: HTMLElement;
   // lastSeq is the newest event applied; older or repeated events (a
   // re-attach replay overlapping the live stream) are ignored.
   lastSeq = 0;
   private readonly container: HTMLElement;
   private segEl: HTMLElement;
+  private markdown: StreamingMarkdown;
   private segment = "";
   private reply = "";
   private readonly tools = new Map<string, ToolRun>();
   private readonly cards = new Map<string, HTMLElement>();
   // run is the open group of consecutive calls; text closes it.
   private run: ToolRun | null = null;
+  private work: CodexWorkGroup | null = null;
+  private readonly workOwners = new Map<string, CodexWorkGroup>();
   private retryNotice: HTMLElement | null = null;
   private divider: HTMLElement | null = null;
   private paintQueued = false;
@@ -93,6 +182,7 @@ export class TurnView {
     this.wrapper = wrapper;
     this.container = textEl.parentElement!;
     this.segEl = textEl;
+    this.markdown = new StreamingMarkdown(textEl);
     textEl.innerHTML = `<span class="thinking-ph">thinking…</span>`;
   }
 
@@ -150,6 +240,10 @@ export class TurnView {
     }
   }
 
+  private mounted(): boolean {
+    return this.wrapper.isConnected && (this.hooks.mounted?.() ?? true) && document.visibilityState !== "hidden";
+  }
+
   private tail(): void {
     if (this.hooks.visible() && this.wrapper.isConnected) {
       followTail();
@@ -161,7 +255,7 @@ export class TurnView {
   // would otherwise land in the new, empty segment and drop this text.
   private flushSegment(): void {
     this.stopPaintTimer();
-    this.segEl.innerHTML = renderMarkdown(this.segment);
+    this.markdown.finish();
     this.dirty = false;
   }
 
@@ -179,7 +273,7 @@ export class TurnView {
   // whole message per token (what this used to do) made background
   // subagents pay for text nobody was looking at.
   private schedulePaint(): void {
-    if (!this.wrapper.isConnected) {
+    if (!this.mounted()) {
       this.dirty = true;
       return;
     }
@@ -190,9 +284,9 @@ export class TurnView {
     this.paintTimer = window.setTimeout(() => {
       this.paintQueued = false;
       this.paintTimer = 0;
-      if (this.wrapper.isConnected) {
+      if (this.mounted()) {
         this.dirty = false;
-        this.segEl.innerHTML = renderMarkdown(this.segment);
+        this.markdown.paint();
         this.tail();
       } else {
         this.dirty = true;
@@ -202,7 +296,7 @@ export class TurnView {
 
   // repaint renders whatever streamed in while the turn was detached.
   repaint(): void {
-    if (!this.wrapper.isConnected) {
+    if (!this.mounted()) {
       return;
     }
     const pending = this.paintQueued;
@@ -211,7 +305,7 @@ export class TurnView {
     }
     if (this.dirty || pending) {
       this.dirty = false;
-      this.segEl.innerHTML = renderMarkdown(this.segment);
+      this.markdown.paint();
     }
     if (this.thinkDirty && this.think) {
       this.thinkDirty = false;
@@ -223,6 +317,7 @@ export class TurnView {
   private newSegment(after: Node): HTMLElement {
     const el = document.createElement("div");
     el.className = SEGMENT_CLASS;
+    this.markdown = new StreamingMarkdown(el);
     this.container.insertBefore(el, after.nextSibling);
     return el;
   }
@@ -250,8 +345,10 @@ export class TurnView {
     }
     this.reply += text;
     this.segment += text;
+    this.markdown.append(text);
     if (this.segment.trim()) {
       this.run = null;
+      this.work = null;
     }
     this.schedulePaint();
   }
@@ -260,6 +357,17 @@ export class TurnView {
     this.clearRetry();
     this.endThinking();
     this.hooks.tool(tool);
+    if (this.hooks.harness === "codex" && tool.name === "image_generation") {
+      const existing = this.cards.get(tool.id);
+      if (existing) updateGeneratedImage(this.hooks.sessionId, existing, tool);
+      else {
+        const card = createGeneratedImage(this.hooks.sessionId, tool);
+        this.cards.set(tool.id, card);
+        this.insertBlock(card);
+      }
+      this.tail();
+      return;
+    }
     if (CARD_TOOLS[tool.name]) {
       this.card(tool);
       return;
@@ -267,40 +375,29 @@ export class TurnView {
     const owner = this.tools.get(tool.id);
     if (owner) {
       owner.upsert(tool);
+      this.workOwners.get(tool.id)?.update(tool);
     } else if (this.run) {
       this.run.upsert(tool);
       this.tools.set(tool.id, this.run);
+      if (this.work) {
+        this.work.update(tool);
+        this.workOwners.set(tool.id, this.work);
+      }
     } else {
       this.flushSegment();
       const run = new ToolRun();
       run.upsert(tool);
-      this.container.insertBefore(run.el, this.segEl.nextSibling);
+      const after = this.placeWork(run.el);
+      if (this.work) {
+        this.work.update(tool);
+        this.workOwners.set(tool.id, this.work);
+      }
       this.tools.set(tool.id, run);
       this.run = run;
       this.segment = "";
-      this.segEl = this.newSegment(run.el);
+      this.segEl = this.newSegment(after);
     }
     this.tail();
-  }
-
-  // jobFinished repaints any call in this turn whose shell job has exited.
-  // The call's result is the snapshot from when the command detached, so
-  // without this its card keeps reading "running in background" after the
-  // process is gone.
-  jobFinished(jobIDs: readonly string[]): void {
-    const gone = new Set(jobIDs);
-    for (const run of new Set(this.tools.values())) {
-      for (const id of run.runningJobIDs()) {
-        if (gone.has(id)) run.markJobFinished(id);
-      }
-    }
-  }
-
-  // jobIDs lists the shell jobs this turn's cards still show as running.
-  runningJobIDs(): string[] {
-    const out: string[] = [];
-    for (const run of new Set(this.tools.values())) out.push(...run.runningJobIDs());
-    return out;
   }
 
   // its own card in the flow (it closes the open tool group), updated in
@@ -318,6 +415,7 @@ export class TurnView {
       this.segment = "";
       this.segEl = this.newSegment(card);
       this.run = null;
+      this.work = null;
     }
     this.tail();
   }
@@ -336,13 +434,20 @@ export class TurnView {
       this.approvals.set(ap.id, card);
       const owner = this.tools.get(ap.id);
       if (owner) {
-        this.container.insertBefore(card, owner.el.nextSibling);
+        const work = this.workOwners.get(ap.id);
+        const block = work?.el ?? owner.el;
+        this.container.insertBefore(card, block.nextSibling);
+        if (work) {
+          this.run = null;
+          this.work = null;
+        }
       } else {
         this.flushSegment();
         this.container.insertBefore(card, this.segEl.nextSibling);
         this.segment = "";
         this.segEl = this.newSegment(card);
         this.run = null;
+        this.work = null;
       }
     }
     if (ap.state === "pending" && this.hooks.visible() && this.wrapper.isConnected) {
@@ -358,10 +463,24 @@ export class TurnView {
     this.endThinking();
     this.flushSegment();
     this.run = null;
+    this.work = null;
     this.container.insertBefore(el, this.segEl.nextSibling);
     this.segment = "";
     this.segEl = this.newSegment(el);
     this.tail();
+  }
+
+  private placeWork(el: HTMLElement): HTMLElement {
+    if (this.hooks.harness !== "codex") {
+      this.container.insertBefore(el, this.segEl.nextSibling);
+      return el;
+    }
+    if (!this.work) {
+      this.work = new CodexWorkGroup();
+      this.container.insertBefore(this.work.el, this.segEl.nextSibling);
+    }
+    this.work.body.append(el);
+    return this.work.el;
   }
 
   // reasoning streams the model's thinking into an open block; the first
@@ -369,12 +488,18 @@ export class TurnView {
   private reasoning(text: string): void {
     if (!this.think) {
       const el = createThinkingBlock("", true);
-      this.insertBlock(el);
+      this.clearRetry();
+      this.flushSegment();
+      this.run = null;
+      const after = this.placeWork(el);
+      this.work?.thought(true);
+      this.segment = "";
+      this.segEl = this.newSegment(after);
       this.think = { el, text: "", started: Date.now(), queued: false };
     }
     const think = this.think;
     think.text += text;
-    if (!this.wrapper.isConnected) {
+    if (!this.mounted()) {
       this.thinkDirty = true;
       return;
     }
@@ -385,6 +510,10 @@ export class TurnView {
     window.setTimeout(() => {
       think.queued = false;
       if (this.think === think) {
+        if (!this.mounted()) {
+          this.thinkDirty = true;
+          return;
+        }
         this.thinkDirty = false;
         paintThinking(think.el, think.text);
         this.tail();
@@ -397,6 +526,7 @@ export class TurnView {
     const think = this.think;
     if (!think) return;
     this.think = null;
+    this.work?.endThought();
     settleThinking(think.el, think.text, Date.now() - think.started);
   }
 
@@ -467,6 +597,7 @@ export class TurnView {
     if (info.phase === "start" || !this.divider) {
       this.flushSegment();
       this.run = null;
+      this.work = null;
       this.divider = createCompactionDivider(compactionText(info), info.summary);
       this.container.insertBefore(this.divider, this.segEl.nextSibling);
       this.segment = "";
@@ -498,7 +629,7 @@ export class TurnView {
       this.flushSegment();
     }
     if (turn.error) {
-      if (!this.reply.trim() && this.tools.size === 0 && this.approvals.size === 0) {
+      if (!this.reply.trim() && this.tools.size === 0 && this.cards.size === 0 && this.approvals.size === 0) {
         this.wrapper.remove();
       } else if (!this.reply.trim()) {
         this.segEl.innerHTML = `<span class="turn-muted">interrupted — the tool calls above already ran</span>`;
@@ -508,7 +639,8 @@ export class TurnView {
     if (!this.reply) {
       this.reply = turn.reply || "";
       this.segment = this.reply;
-      this.segEl.innerHTML = renderMarkdown(this.segment);
+      this.markdown.append(this.segment);
+      this.markdown.finish();
     }
     this.tail();
     return null;

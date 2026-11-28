@@ -107,7 +107,11 @@ async function sendAgentMessage(agentId: string, input: HTMLTextAreaElement, for
 export function loadAgent(tab: AgentTab): Promise<void> {
   const root = liveRoot(tab.agentId);
   const view = tab.body.querySelector<HTMLElement>(".pane-agent-body")!;
-  if (root.parentElement === view || tab.loading) return tab.loading ?? Promise.resolve();
+  if (root.parentElement === view) {
+    if (!tab.body.hidden) repaintLive(tab.agentId);
+    return tab.loading ?? Promise.resolve();
+  }
+  if (tab.loading) return tab.loading;
   tab.loading = (async () => {
     beginAttach(tab.agentId);
     try {
@@ -119,7 +123,7 @@ export function loadAgent(tab: AgentTab): Promise<void> {
       finishAttach(tab.agentId, snap);
       if (state.sessionId !== tab.agentId) view.append(root);
       view.scrollTop = view.scrollHeight;
-      repaintLive(tab.agentId);
+      if (!tab.body.hidden) repaintLive(tab.agentId);
       paintHead(tab);
     } catch (error) {
       abortAttach(tab.agentId);

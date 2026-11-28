@@ -52,7 +52,6 @@ export function initIDEActivity(): void {
     button.setAttribute("aria-expanded", "false");
   };
   button.addEventListener("click", () => {
-    window.dispatchEvent(new Event("paladin:ide-hide-explorer"));
     list.hidden = !list.hidden;
     button.setAttribute("aria-expanded", String(!list.hidden));
     if (!list.hidden) paint();
@@ -74,6 +73,7 @@ export function initIDEActivity(): void {
     }
   });
   window.addEventListener("paladin:sessions-changed", paint);
+  window.addEventListener("paladin:session-activity", paint);
   window.addEventListener("paladin:workspace-changed", paint);
   paint();
 }

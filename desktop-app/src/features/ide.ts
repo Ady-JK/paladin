@@ -48,11 +48,13 @@ let confirmReload = "";
 let openRequest = 0;
 let browserActive = false;
 let explorerVisible = true;
+// Set once the user has opened or closed the explorer themselves this run: from
+// then on a saved layout no longer decides it, so a change of mode cannot undo
+// what they chose.
+let explorerTouched = false;
 
 // The shell's panel animation (--panel-anim in shell.css) and one frame:
 // the pause a drawer handoff waits so the closing panel settles first.
-const PANEL_ANIM_MS = 200;
-const FRAME_MS = 16;
 let agentVisible = true;
 let restoring = false;
 let restoreInteracted = false;
@@ -105,7 +107,7 @@ async function restoreLayout(root: string, epoch: number): Promise<void> {
     if (!enabled || cwd !== root || workspaceEpoch !== epoch || !layout) return;
     validateLayout(root, layout);
     if (!restoreInteracted) {
-      explorerVisible = layout.explorerVisible !== false;
+      if (!explorerTouched) explorerVisible = layout.explorerVisible !== false;
       agentVisible = layout.agentVisible !== false;
       syncPaneVisibility();
     }
@@ -454,7 +456,6 @@ function placeExplorer(): void {
 }
 
 function syncPaneVisibility(): void {
-  if (!state.collapsed) explorerVisible = false;
   $("#agentSplit").classList.toggle("ide-agent-hidden", enabled && !agentVisible);
   const explorer = $(".ide-explorer");
   placeExplorer();
@@ -469,17 +470,10 @@ function syncPaneVisibility(): void {
   button.setAttribute("title", label);
   button.setAttribute("aria-pressed", String(explorerVisible));
   window.dispatchEvent(new Event("resize"));
-  // Only a panel that is actually opening takes the column slot, and it
-  // says so with its own event. The tabs drawer listens for this instead of
-  // for every ide-hide-explorer/ide-show-explorer dispatch: a close
-  // animation that finishes later than the user's next action used to close
-  // a panel that had just been opened.
-  if (explorerVisible) window.dispatchEvent(new Event("paladin:explorer-opened"));
 }
 
 function setEnabled(on: boolean): void {
   enabled = on;
-  if (!on) explorerVisible = false;
   $("#agentSplit").classList.toggle("ide-mode", on);
   $("#ideProblemsToggle").hidden = !on;
   $("#ideWorkspace").hidden = !on;
@@ -601,51 +595,21 @@ export async function initIDE(): Promise<void> {
     const mode = (event as CustomEvent<string>).detail;
     if (mode !== "ide" && enabled) setEnabled(false);
   });
+  // The explorer is opened and closed by its own button and nothing else: not a
+  // click elsewhere, not Escape, not picking a file, not another panel opening,
+  // not a change of mode. It can sit open beside the sessions column.
   window.addEventListener("paladin:ide-toggle-explorer", () => {
+    explorerTouched = true;
     explorerVisible = !explorerVisible;
     syncPaneVisibility();
     scheduleLayout();
   });
-  window.addEventListener("paladin:ide-show-explorer", (event) => {
+  window.addEventListener("paladin:ide-show-explorer", () => {
+    explorerTouched = true;
     explorerVisible = true;
     syncWorkspace();
-    // A drawer switch is a handoff, not a scramble: the sessions drawer is
-    // already collapsing (window.ts closed it synchronously on this same
-    // event), so let it finish before this one grows — the incoming panel
-    // then animates from a settled left edge, left-to-right, instead of
-    // riding the outgoing column leftward.
-    const switching = (event as CustomEvent<{ switching?: boolean }>).detail?.switching === true;
-    if (switching) {
-      setTimeout(() => {
-        syncPaneVisibility();
-        scheduleLayout();
-      }, PANEL_ANIM_MS + FRAME_MS);
-      return;
-    }
     syncPaneVisibility();
     scheduleLayout();
-  });
-  window.addEventListener("paladin:ide-hide-explorer", () => {
-    if (!explorerVisible) return;
-    explorerVisible = false;
-    syncPaneVisibility();
-    scheduleLayout();
-  });
-  document.addEventListener(
-    "pointerdown",
-    (event) => {
-      if (!explorerVisible) return;
-      const target = event.target as Element | null;
-      if (target?.closest(".ide-explorer, #rail, .modal-overlay")) return;
-      window.dispatchEvent(new Event("paladin:ide-hide-explorer"));
-    },
-    true,
-  );
-  explorer.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    event.stopPropagation();
-    window.dispatchEvent(new Event("paladin:ide-hide-explorer"));
-    $("#ideExplorerToggle").focus();
   });
   window.addEventListener("paladin:ide-toggle-agent", () => {
     if (!enabled) return;
@@ -679,7 +643,6 @@ export async function initIDE(): Promise<void> {
     const file = target.closest<HTMLElement>("[data-ide-file]")?.dataset.ideFile;
     if (file) {
       void openFile(file);
-      window.dispatchEvent(new Event("paladin:ide-hide-explorer"));
       if (!enabled) toast("Use the IDE button to view the selected file.");
     } else if (folder) {
       if (expanded.delete(folder)) paintTree();

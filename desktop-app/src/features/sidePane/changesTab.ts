@@ -1,7 +1,7 @@
 import { errorText } from "./utils";
 import * as api from "../../core/api";
 import { escapeAttr, escapeHtml } from "../../core/format";
-import type { SessionChanges } from "../../core/types";
+import type { ChangedFile, SessionChanges } from "../../core/types";
 import { icon } from "../../icons";
 import type { ChangesTab } from "./types";
 
@@ -54,11 +54,38 @@ export function newChangesTab(
   return tab;
 }
 
+const hasCounts = (f: ChangedFile): f is ChangedFile & { added: number; removed: number } =>
+  f.added !== undefined && f.removed !== undefined;
+
+const countsHtml = (added: number, removed: number): string =>
+  `<b class="tool-add">+${added}</b><b class="tool-del">-${removed}</b>`;
+
+// The right edge of a row: its line counts, led by "new" or "deleted" when the
+// file was not just edited. A file with no counts (a binary one) keeps its
+// status word.
+function fileMeta(f: ChangedFile): string {
+  if (!hasCounts(f)) return f.status;
+  return (f.status === "modified" ? "" : `<em>${f.status}</em>`) + countsHtml(f.added, f.removed);
+}
+
+// totalHtml sums the counted files for the header: "12 files +340 -91".
+function totalHtml(files: ChangedFile[] | undefined): string {
+  if (!files?.length) return "";
+  const counted = files.filter(hasCounts);
+  const sum = counted.length
+    ? ` ${countsHtml(
+        counted.reduce((n, f) => n + f.added, 0),
+        counted.reduce((n, f) => n + f.removed, 0),
+      )}`
+    : "";
+  return `<small class="change-total">${files.length} ${files.length === 1 ? "file" : "files"}${sum}</small>`;
+}
+
 export function paintChangesTab(tab: ChangesTab, data: SessionChanges | undefined): void {
   const files = tab.turn === null ? data?.files : data?.turns.find((t) => t.turn === tab.turn)?.files;
   paintContent(
     tab.body.querySelector<HTMLElement>(".change-scope")!,
-    `<span>${tab.turn === null ? "Session changes" : "Turn changes"}</span>` +
+    `<span>${tab.turn === null ? "Session changes" : "Turn changes"}${totalHtml(files)}</span>` +
       (tab.turn === null ? "" : `<button type="button" data-change-all>All session changes</button>`),
     true,
   );
@@ -78,7 +105,7 @@ export function paintChangesTab(tab: ChangesTab, data: SessionChanges | undefine
       .map(
         (f) =>
           `<button type="button" class="change-file${tab.selected === f.path ? " is-active" : ""}" aria-pressed="${tab.selected === f.path}" data-change-file="${escapeAttr(f.path)}" title="${escapeAttr(f.path)}">` +
-          `${icon("tl-file", "h-3.5 w-3.5")}<span>${escapeHtml(f.path)}</span><small>${f.status}</small></button>`,
+          `${icon("tl-file", "h-3.5 w-3.5")}<span>${escapeHtml(f.path)}</span><small>${fileMeta(f)}</small></button>`,
       )
       .join("");
     paintContent(list, content, true);

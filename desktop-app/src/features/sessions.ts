@@ -7,6 +7,7 @@ import {
   confirmModalEl,
   confirmTitleEl,
   inputEl,
+  jumpStartEl,
   messagesEl,
   modelSelectLabelEl,
   parentBarEl,
@@ -18,6 +19,8 @@ import {
 } from "../core/dom";
 import { bare, escapeAttr, escapeHtml, shortPath, splitModel } from "../core/format";
 import { state } from "../core/state";
+import { onSessionActivity, sessionActivityChanged } from "../core/sessionActivity";
+import { reconcileHtml } from "../ui/reconcile";
 import { CODEX } from "../core/harness";
 import type { AgentInfo, AgentStatus, HistoryPage, MessageInfo, SessionInfo } from "../core/types";
 import { paintResources, resBadge } from "./resources";
@@ -25,7 +28,8 @@ import { toast } from "../ui/toast";
 import { closeModal, openModal } from "../ui/anim";
 import { setStatus } from "../ui/status";
 import { icon } from "../icons";
-import { renderGreeting, scrollToBottom } from "./chatView";
+import { renderGreeting, scrollToBottom, setJumpStartBusy, setMoreAbove, unpinFollow } from "./chatView";
+import { prependRows } from "./prependRows";
 import { buildHistory } from "./sessions/history";
 import { clearTodos, refreshTodos } from "./todos";
 import { clearUsage, refreshUsage } from "./usage";
@@ -165,7 +169,7 @@ function childRow(child: SessionInfo): string {
       <span class="child-name truncate">${escapeHtml(sub.name || child.title)}</span>
       ${forked}
       <span class="agent-type">${escapeHtml(sub.type)}</span>
-      ${hasAgentBrowser(child.sessionId) ? `<span title="Agent browser open" aria-label="Agent browser open">${icon("globe", "h-3 w-3")}</span>` : ""}
+      ${hasAgentBrowser(child.sessionId) ? browserIndicator() : ""}
       ${agentStatusHtml(agentStatus(child))}
     </button>`;
 }
@@ -190,20 +194,16 @@ function childrenBlock(parent: SessionInfo, kids: SessionInfo[], tree?: sessionT
 
 type Engine = "paladin" | "codex" | "claude";
 
-// ENGINES is the order a project lists its sections in; every session
-// belongs to exactly one (anything that is not Codex or Claude is Paladin's).
-const ENGINES: ReadonlyArray<{ id: Engine; label: string }> = [
-  { id: "paladin", label: "Paladin" },
-  { id: "codex", label: "Codex" },
-  { id: "claude", label: "Claude Code" },
-];
+// Every session belongs to exactly one engine (anything that is not Codex or
+// Claude is Paladin's), and says so with a chip. The label is the short name.
+const ENGINE_LABELS: Readonly<Record<Engine, string>> = { paladin: "Paladin", codex: "Codex", claude: "Claude" };
 
 function engineOf(session: SessionInfo): Engine {
   return session.harness === CODEX ? "codex" : session.harness === "claude" ? "claude" : "paladin";
 }
 
-// engineChip says which engine runs a session: Codex or Claude Code (the
-// user's own CLIs) or Paladin's agent.
+// engineChip says which engine runs a session: Codex or Claude (the user's
+// own CLIs) or Paladin's agent. Each engine has its own colour (see sidebar.css).
 function engineChip(session: SessionInfo): string {
   const engine = engineOf(session);
   const title =
@@ -212,8 +212,7 @@ function engineChip(session: SessionInfo): string {
       : engine === "claude"
         ? "Runs on your Claude Code CLI"
         : "Runs on Paladin's agent";
-  const label = ENGINES.find((e) => e.id === engine)?.label ?? "Paladin";
-  return `<span class="session-harness" data-engine="${engine}" title="${title}">${label}</span>`;
+  return `<span class="session-harness" data-engine="${engine}" title="${title}">${ENGINE_LABELS[engine]}</span>`;
 }
 
 // projectAddButton is a folder's "+": it opens the engine menu, and shows a
@@ -228,23 +227,12 @@ function projectAddButton(cwd: string): string {
   return `<button type="button" class="project-add" data-new-in="${escapeAttr(cwd)}" title="New session in ${name}" aria-label="New session in ${name}" aria-haspopup="menu">${icon("plus", "h-3.5 w-3.5")}</button>`;
 }
 
-// engineSections splits one project's sessions into a labelled section per
-// engine, so a folder worked on with several agents stays readable. Empty
-// sections are not drawn.
-function engineSections(group: SessionInfo[], row: (session: SessionInfo) => string): string {
-  return ENGINES.map(({ id, label }) => {
-    const rows = group.filter((s) => engineOf(s) === id);
-    if (rows.length === 0) return "";
-    return `<div class="project-engine" data-engine-group="${id}"><div class="project-engine-label">${label}</div>${rows.map(row).join("")}</div>`;
-  }).join("");
-}
-
 function sessionRow(session: SessionInfo, kids: SessionInfo[] = [], tree?: sessionTree): string {
   const active = session.sessionId === state.sessionId;
   const title = session.title || "untitled session";
   const live = liveBadge(session.sessionId);
   return `
-    <div${live ? ` data-live="${live}"` : ""} class="session-row group${active ? " is-active" : ""}">
+    <div data-session-row="${escapeAttr(session.sessionId)}"${live ? ` data-live="${live}"` : ""} class="session-row group${active ? " is-active" : ""}">
       ${
         renaming?.id === session.sessionId
           ? `<input class="session-rename" data-rename="${escapeAttr(session.sessionId)}" value="${escapeHtml(renaming.draft)}" spellcheck="false" aria-label="Session title" />`
@@ -256,7 +244,7 @@ function sessionRow(session: SessionInfo, kids: SessionInfo[] = [], tree?: sessi
       ${session.forkedFrom ? `<span class="session-forked" title="Forked from another session" aria-label="Forked">${icon("sl-fork", "h-3 w-3")}</span>` : ""}
       ${session.worktree ? `<span class="session-branch" title="Worktree ${escapeAttr(session.worktree.path)}">${icon("code-branch", "h-2.5 w-2.5")}<span>${escapeHtml(session.worktree.branch.replace(/^paladin\//, ""))}</span></span>` : ""}
       ${session.damaged ? `<span class="session-damaged" title="Unreadable: ${escapeAttr(session.damaged)}">${icon("warning", "h-3 w-3")}</span>` : ""}
-      ${hasAgentBrowser(session.sessionId) || kids.some((kid) => hasAgentBrowser(kid.sessionId)) ? `<span title="Agent browser open" aria-label="Agent browser open">${icon("globe", "h-3 w-3")}</span>` : ""}
+      ${hasAgentBrowser(session.sessionId) || kids.some((kid) => hasAgentBrowser(kid.sessionId)) ? browserIndicator() : ""}
       ${liveIndicator(session.sessionId, live)}
       ${resBadge(session.sessionId)}
       <button data-row-menu="${escapeAttr(session.sessionId)}" class="session-del session-more" title="More" aria-haspopup="menu">
@@ -366,7 +354,7 @@ function forkRow(session: SessionInfo): string {
   const title = session.title || "untitled session";
   const live = liveBadge(session.sessionId);
   return `
-    <div${live ? ` data-live="${live}"` : ""} class="session-row session-fork-row group${active ? " is-active" : ""}" data-fork-of="${escapeAttr(session.forkedFrom ?? "")}">
+    <div data-session-row="${escapeAttr(session.sessionId)}"${live ? ` data-live="${live}"` : ""} class="session-row session-fork-row group${active ? " is-active" : ""}" data-fork-of="${escapeAttr(session.forkedFrom ?? "")}">
       <span class="fork-guide" aria-hidden="true">${icon("sl-fork", "h-3 w-3")}</span>
       ${
         renaming?.id === session.sessionId
@@ -376,7 +364,7 @@ function forkRow(session: SessionInfo): string {
       </button>`
       }
       ${engineChip(session)}
-      ${hasAgentBrowser(session.sessionId) ? `<span title="Agent browser open" aria-label="Agent browser open">${icon("globe", "h-3 w-3")}</span>` : ""}
+      ${hasAgentBrowser(session.sessionId) ? browserIndicator() : ""}
       ${liveIndicator(session.sessionId, live)}
       ${resBadge(session.sessionId)}
       <button data-row-menu="${escapeAttr(session.sessionId)}" class="session-del session-more" title="More" aria-haspopup="menu">
@@ -419,8 +407,9 @@ export function renderSessions(): void {
     const empty = `<p class="px-2 py-1 text-slate-400">${filter ? "no session matches" : "no sessions yet"}</p>`;
     if (empty !== lastSessionListHtml) {
       lastSessionListHtml = empty;
-      sessionListEl.innerHTML = empty;
+      reconcileHtml(sessionListEl, empty);
     }
+    subscribeRows(tree);
     return;
   }
 
@@ -447,7 +436,7 @@ export function renderSessions(): void {
           </button>
           ${cwd ? projectAddButton(cwd) : ""}
         </div>
-        <div class="project-list"${open ? "" : " hidden"}>${engineSections(group, (s) => sessionRow(s, tree.agentsOf.get(s.sessionId), tree) + forkRows(s, tree, 1))}</div>
+        <div class="project-list"${open ? "" : " hidden"}>${group.map((s) => sessionRow(s, tree.agentsOf.get(s.sessionId), tree) + forkRows(s, tree, 1)).join("")}</div>
       </div>`;
   }
 
@@ -459,12 +448,12 @@ export function renderSessions(): void {
       const active = session.sessionId === state.sessionId;
       const live = liveBadge(session.sessionId);
       html += `
-        <div${live ? ` data-live="${live}"` : ""} class="recent-row${active ? " is-active" : ""}">
+        <div data-recent-row="${escapeAttr(session.sessionId)}"${live ? ` data-live="${live}"` : ""} class="recent-row${active ? " is-active" : ""}">
           <button data-recent="${escapeAttr(session.sessionId)}" class="session-pick" title="${escapeHtml(title)} · ${escapeAttr(shortPath(session.cwd))}">
             <span class="truncate">${escapeHtml(title)}</span>
           </button>
           ${engineChip(session)}
-          ${hasAgentBrowser(session.sessionId) || (tree.agentsOf.get(session.sessionId) ?? []).some((kid) => hasAgentBrowser(kid.sessionId)) || (tree.forksOf.get(session.sessionId) ?? []).some((kid) => hasAgentBrowser(kid.sessionId)) ? `<span title="Agent browser open" aria-label="Agent browser open">${icon("globe", "h-3 w-3")}</span>` : ""}
+          ${hasAgentBrowser(session.sessionId) || (tree.agentsOf.get(session.sessionId) ?? []).some((kid) => hasAgentBrowser(kid.sessionId)) || (tree.forksOf.get(session.sessionId) ?? []).some((kid) => hasAgentBrowser(kid.sessionId)) ? browserIndicator() : ""}
           ${liveIndicator(session.sessionId, live)}
         </div>`;
     }
@@ -476,8 +465,9 @@ export function renderSessions(): void {
   const changed = html !== lastSessionListHtml;
   if (changed) {
     lastSessionListHtml = html;
-    sessionListEl.innerHTML = html;
+    reconcileHtml(sessionListEl, html);
   }
+  subscribeRows(tree);
   if (changed && renaming) {
     const input = sessionListEl.querySelector<HTMLInputElement>(`input[data-rename="${CSS.escape(renaming.id)}"]`);
     if (input) {
@@ -486,7 +476,89 @@ export function renderSessions(): void {
   }
 }
 
+function browserIndicator(): string {
+  return `<span data-session-browser title="Agent browser open" aria-label="Agent browser open">${icon("globe", "h-3 w-3")}</span>`;
+}
+
+// Patch only the status slot; the row, its buttons, and resource measurements
+// keep their identity. Catalog refreshes rebuild these keyed subscriptions.
+function patchStatus(row: HTMLElement, selector: string, html: string): void {
+  const old = row.querySelector<HTMLElement>(`:scope > ${selector}`);
+  if (old?.outerHTML === html) return;
+  if (!html) {
+    old?.remove();
+    return;
+  }
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const next = template.content.firstElementChild!;
+  if (old) old.replaceWith(next);
+  else row.insertBefore(next, row.querySelector(":scope > .session-more"));
+}
+
+let rowSubscriptions: (() => void)[] = [];
+let catalogSessionIds = new Set<string>();
+const wiredRenames = new WeakSet<HTMLInputElement>();
+
+function subscribeRows(tree: sessionTree): void {
+  catalogSessionIds = new Set(state.sessions.map((session) => session.sessionId));
+  for (const unsubscribe of rowSubscriptions) unsubscribe();
+  rowSubscriptions = [];
+  const bindings = new Map<string, HTMLElement[]>();
+  for (const row of Array.from(
+    sessionListEl.querySelectorAll<HTMLElement>("[data-session-row], [data-recent-row], [data-child]"),
+  )) {
+    const id = row.dataset.sessionRow ?? row.dataset.recentRow ?? row.dataset.child!;
+    const rows = bindings.get(id) ?? [];
+    rows.push(row);
+    bindings.set(id, rows);
+  }
+  const toggles = new Map(
+    Array.from(sessionListEl.querySelectorAll<HTMLElement>("[data-kids-toggle]")).map((el) => [
+      el.dataset.kidsToggle!,
+      el,
+    ]),
+  );
+  for (const session of state.sessions) {
+    const id = session.sessionId;
+    const rows = bindings.get(id) ?? [];
+    const kids = tree.agentsOf.get(id) ?? [];
+    const forks = tree.forksOf.get(id) ?? [];
+    const update = (): void => {
+      const live = liveBadge(id);
+      for (const row of rows) {
+        if (row.classList.contains("session-child"))
+          patchStatus(row, ".agent-status", agentStatusHtml(agentStatus(session)));
+        else {
+          if (live) row.dataset.live = live;
+          else delete row.dataset.live;
+          patchStatus(row, ".live-ind", liveIndicator(id, live));
+        }
+        const aggregate = !row.classList.contains("session-fork-row") && !row.classList.contains("session-child");
+        const browser =
+          hasAgentBrowser(id) ||
+          (aggregate && kids.some((kid) => hasAgentBrowser(kid.sessionId))) ||
+          (row.classList.contains("recent-row") && forks.some((fork) => hasAgentBrowser(fork.sessionId)));
+        patchStatus(row, "[data-session-browser]", browser ? browserIndicator() : "");
+      }
+      const toggle = toggles.get(id);
+      if (toggle)
+        patchStatus(
+          toggle,
+          ".agent-dot",
+          kids.some((kid) => ["running", "queued"].includes(agentStatus(kid)))
+            ? '<span class="agent-dot" data-status="running" aria-hidden="true"></span>'
+            : "",
+        );
+    };
+    rowSubscriptions.push(onSessionActivity(id, update));
+    for (const child of [...kids, ...forks]) rowSubscriptions.push(onSessionActivity(child.sessionId, update));
+  }
+}
+
 function wireRename(input: HTMLInputElement, keepCaret: boolean): void {
+  if (wiredRenames.has(input)) return;
+  wiredRenames.add(input);
   const id = input.dataset.rename ?? "";
   input.focus();
   if (!keepCaret) {
@@ -872,7 +944,8 @@ export function onAgentsChanged(agent: AgentInfo): void {
   if (state.sessionId === agent.agentId && state.subagent) {
     state.subagent = child.subagent;
   }
-  renderSessions();
+  if (!catalogSessionIds.has(agent.agentId)) renderSessions();
+  else sessionActivityChanged(agent.agentId);
   autoOpenChildTabs();
 }
 
@@ -884,6 +957,10 @@ const HISTORY_PAGE = 120;
 let historyStart = 0;
 let historyHasMore = false;
 let historyLoading = false;
+// The one request for an older page that is in flight, so every caller waits
+// on it instead of starting another, and the one older-turn paint at a time.
+let earlierFetch: Promise<void> | null = null;
+let paintingEarlier = false;
 let prefetchedHistory: { sessionId: string; before: number; page: Promise<HistoryPage> } | null = null;
 // Turn groups fetched but not yet painted. Scroll-to-top pops one group
 // per hit, so climbing into deep history happens one question at a time
@@ -952,92 +1029,153 @@ function paintEarlierRow(): void {
   else wrap.textContent = "";
 }
 
+// syncMoreAbove tells the chat view whether older history is still unpainted
+// (pages not fetched, or turns fetched and waiting), for the Jump to start
+// button.
+function syncMoreAbove(): void {
+  setMoreAbove(historyHasMore || earlierGroups.length > 0);
+}
+
 // fetchEarlierPage brings in the next page of older rows and parks its
 // turn groups in the queue. Row ordinals count from the start of the
 // session, so a turn landing at the end meanwhile does not shift what
-// `historyStart` points at.
-async function fetchEarlierPage(): Promise<void> {
+// `historyStart` points at. Callers share one request: asking again while
+// one is in flight waits for it.
+function fetchEarlierPage(): Promise<void> {
+  if (earlierFetch) return earlierFetch;
   const id = state.sessionId;
-  if (!id || historyLoading || !historyHasMore || earlierGroups.length) return;
+  if (!id || !historyHasMore || earlierGroups.length) return Promise.resolve();
   const generation = openGeneration;
-  historyLoading = true;
-  paintEarlierRow();
-  const cwd = state.cwd || null;
-  const before = historyStart;
-  try {
-    const cached = prefetchedHistory;
-    let page: HistoryPage;
-    if (cached?.sessionId === id && cached.before === before) {
-      page = await cached.page.catch(() => api.sessionHistoryPage(id, cwd, HISTORY_PAGE, before));
-    } else {
-      page = await api.sessionHistoryPage(id, cwd, HISTORY_PAGE, before);
-    }
-    if (generation !== openGeneration || id !== state.sessionId) return;
-    // Groups nearest the painted top must prepend first, so the queue
-    // is newest-first and each hit shifts the head.
-    earlierGroups = splitTurnGroups(page.messages).reverse();
-    historyStart = page.start;
-    historyHasMore = page.hasMore;
-    if (!page.hasMore) {
-      messagesEl.querySelector(".history-earlier")?.remove();
-    }
-    prefetchEarlierHistory(id);
-  } catch (error) {
-    if (generation === openGeneration && id === state.sessionId) {
-      toast(`Could not load earlier messages: ${String(error)}`, "error");
-    }
-  } finally {
-    if (generation === openGeneration) {
-      historyLoading = false;
-      paintEarlierRow();
-      // A scroll-hit that arrived while this request was in flight
-      // could not act: with scrollTop already 0 no new scroll event
-      // will ever come, so its turn is prepended here instead of
-      // leaving the user stuck at the top.
-      if (pendingTopHit && earlierGroups.length) {
-        pendingTopHit = false;
-        void loadEarlierTurn();
+  const run: Promise<void> = (async () => {
+    historyLoading = true;
+    paintEarlierRow();
+    const cwd = state.cwd || null;
+    const before = historyStart;
+    try {
+      const cached = prefetchedHistory;
+      let page: HistoryPage;
+      if (cached?.sessionId === id && cached.before === before) {
+        page = await cached.page.catch(() => api.sessionHistoryPage(id, cwd, HISTORY_PAGE, before));
+      } else {
+        page = await api.sessionHistoryPage(id, cwd, HISTORY_PAGE, before);
+      }
+      if (generation !== openGeneration || id !== state.sessionId) return;
+      // Groups nearest the painted top must prepend first, so the queue
+      // is newest-first and each hit shifts the head.
+      earlierGroups = splitTurnGroups(page.messages).reverse();
+      historyStart = page.start;
+      historyHasMore = page.hasMore;
+      if (!page.hasMore) messagesEl.querySelector(".history-earlier")?.remove();
+      syncMoreAbove();
+      prefetchEarlierHistory(id);
+    } catch (error) {
+      if (generation === openGeneration && id === state.sessionId) {
+        toast(`Could not load earlier messages: ${String(error)}`, "error");
+      }
+    } finally {
+      if (generation === openGeneration) {
+        historyLoading = false;
+        paintEarlierRow();
       }
     }
-  }
+  })().finally(() => {
+    if (earlierFetch === run) earlierFetch = null;
+  });
+  earlierFetch = run;
+  return run;
 }
 
-// pendingTopHit records a scroll-hit that arrived while a page fetch was
-// already in flight. The view is already at the top, so no further
-// scroll event would ever fire; the fetch serves it when it lands.
-let pendingTopHit = false;
+// olderRowsMount is where older rows go: right under the "earlier" hairline,
+// above every row painted so far (or at the very top once the hairline is
+// gone). Never before the hairline and never at the end: the first made
+// each older turn land under the one before it, and the second dropped the
+// oldest turns below the newest message.
+function olderRowsMount(): ChildNode | null {
+  const hairline = messagesEl.querySelector(":scope > .history-earlier");
+  return hairline ? hairline.nextSibling : messagesEl.firstChild;
+}
 
-// loadEarlierTurn prepends exactly one whole turn group — the one just
-// above the current top — and fetches the next page when the queue runs
-// dry. Scroll-to-top calls this, so climbing into deep history happens
-// one question at a time.
+// loadEarlierTurn prepends exactly one whole turn group, the one just above
+// the painted top, and fetches the next page when the queue runs dry. One
+// paint runs at a time, so a burst of scroll events cannot stack several.
 async function loadEarlierTurn(): Promise<void> {
-  if (!state.sessionId) return;
-  if (historyLoading) {
-    if (historyHasMore || earlierGroups.length) pendingTopHit = true;
-    return;
-  }
-  if (!earlierGroups.length) {
-    if (!historyHasMore) return;
-    await fetchEarlierPage();
-    if (!earlierGroups.length) return;
-  }
-  const group = earlierGroups.shift()!;
+  if (!state.sessionId || paintingEarlier) return;
+  paintingEarlier = true;
   const generation = openGeneration;
-  const holder = document.createElement("div");
-  buildHistory(holder, group, !state.subagent);
-  const anchor = messagesEl.querySelector(".history-earlier");
-  const prevHeight = chatViewEl.scrollHeight;
-  const prevTop = chatViewEl.scrollTop;
-  const fragment = document.createDocumentFragment();
-  while (holder.firstChild) fragment.append(holder.firstChild);
-  messagesEl.insertBefore(fragment, anchor);
-  // Keep the row the user was reading under the cursor.
-  chatViewEl.scrollTop = prevTop + (chatViewEl.scrollHeight - prevHeight);
-  if (generation !== openGeneration) return;
-  paintEarlierRow();
-  // Warm the next page while the user reads this one.
-  if (!earlierGroups.length && historyHasMore) void fetchEarlierPage();
+  try {
+    if (!earlierGroups.length) {
+      if (!historyHasMore) return;
+      await fetchEarlierPage();
+    }
+    const group = earlierGroups.shift();
+    if (generation !== openGeneration || !group) return;
+    const holder = document.createElement("div");
+    buildHistory(holder, group, !state.subagent);
+    const fragment = document.createDocumentFragment();
+    while (holder.firstChild) fragment.append(holder.firstChild);
+    prependRows(chatViewEl, messagesEl, fragment, olderRowsMount());
+    paintEarlierRow();
+    syncMoreAbove();
+    // Warm the next page while the user reads this one.
+    if (!earlierGroups.length && historyHasMore) void fetchEarlierPage();
+  } finally {
+    paintingEarlier = false;
+  }
+  // Short turns can leave the reader still near the top.
+  requestAnimationFrame(loadEarlierIfNear);
+}
+
+// NEAR_TOP_MIN_PX is the smallest distance from the top at which the next
+// older turn starts loading: one screen, so it is painted before the reader
+// gets there instead of stopping them at a hard top.
+const NEAR_TOP_MIN_PX = 400;
+
+function loadEarlierIfNear(): void {
+  if (chatViewEl.clientHeight === 0) return;
+  if (chatViewEl.scrollTop > Math.max(NEAR_TOP_MIN_PX, chatViewEl.clientHeight)) return;
+  if (historyHasMore || earlierGroups.length) void loadEarlierTurn();
+}
+
+// jumpToStart loads every older turn, then puts the reader on the first
+// message. The turns are built off screen, a frame at a time so the app stays
+// responsive, and inserted in one go.
+async function jumpToStart(): Promise<void> {
+  const id = state.sessionId;
+  if (!id || paintingEarlier) return;
+  paintingEarlier = true;
+  const generation = openGeneration;
+  const live = (): boolean => generation === openGeneration && id === state.sessionId;
+  setJumpStartBusy(true);
+  unpinFollow();
+  try {
+    const groups: MessageInfo[][] = [];
+    for (;;) {
+      groups.push(...earlierGroups.splice(0));
+      if (!historyHasMore) break;
+      await fetchEarlierPage();
+      if (!live()) return;
+      if (!earlierGroups.length) break;
+    }
+    const fragment = document.createDocumentFragment();
+    let sliceStart = performance.now();
+    for (const group of groups.reverse()) {
+      const holder = document.createElement("div");
+      buildHistory(holder, group, !state.subagent);
+      while (holder.firstChild) fragment.append(holder.firstChild);
+      if (performance.now() - sliceStart > 12) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        if (!live()) return;
+        sliceStart = performance.now();
+      }
+    }
+    messagesEl.insertBefore(fragment, olderRowsMount());
+    paintEarlierRow();
+    syncMoreAbove();
+    chatViewEl.scrollTop = 0;
+  } finally {
+    paintingEarlier = false;
+    setJumpStartBusy(false);
+  }
 }
 
 // renderHistory paints a persisted transcript page. An older core may
@@ -1047,8 +1185,12 @@ function renderHistory(raw: HistoryPage | MessageInfo[]): void {
   historyStart = page.start ?? 0;
   historyHasMore = page.hasMore === true;
   historyLoading = false;
+  earlierFetch = null;
+  paintingEarlier = false;
   prefetchedHistory = null;
   earlierGroups = [];
+  syncMoreAbove();
+  setJumpStartBusy(false);
   messagesEl.innerHTML = "";
   // One layout for the whole transcript: keep the container display:none
   // while rows are appended, then paint once.
@@ -1068,6 +1210,9 @@ function renderHistory(raw: HistoryPage | MessageInfo[]): void {
 
   scrollToBottom();
   prefetchEarlierHistory(state.sessionId);
+  // A page shorter than the screen has nothing above to scroll to: keep
+  // filling it in.
+  requestAnimationFrame(loadEarlierIfNear);
 }
 
 export function newSession(): void {
@@ -1093,6 +1238,10 @@ export function newSession(): void {
   void reloadContextSources();
 
   messagesEl.innerHTML = "";
+  historyHasMore = false;
+  earlierGroups = [];
+  earlierFetch = null;
+  syncMoreAbove();
   renderGreeting();
 
   renderSessions();
@@ -1102,6 +1251,11 @@ export function newSession(): void {
 
 // initSessions wires the session search and the delete confirm dialog.
 export function initSessions(): void {
+  window.addEventListener("paladin:session-activity", (event) => {
+    const ids = new Set((event as CustomEvent<string[]>).detail);
+    if (state.sessionId && ids.has(state.sessionId)) paintParentBar();
+    paintAgentTabs(ids);
+  });
   void api.startCodexDiscovery().catch((error: unknown) => console.debug("Codex discovery unavailable", error));
   void api.startClaudeDiscovery().catch((error: unknown) => console.debug("Claude discovery unavailable", error));
   window.setInterval(() => void syncLinkedSession(), 3000);
@@ -1113,11 +1267,8 @@ export function initSessions(): void {
   // itself: the old "Load earlier messages" button is gone, so deep
   // history reads like one continuous climb. One hit prepends exactly
   // one whole turn group (see loadEarlierTurn).
-  chatViewEl.addEventListener("scroll", () => {
-    if (chatViewEl.scrollTop <= 0 && (historyHasMore || earlierGroups.length)) {
-      void loadEarlierTurn();
-    }
-  });
+  chatViewEl.addEventListener("scroll", loadEarlierIfNear, { passive: true });
+  jumpStartEl.addEventListener("click", () => void jumpToStart());
   let searchTimer = 0;
   searchInputEl.addEventListener("input", () => {
     window.clearTimeout(searchTimer);

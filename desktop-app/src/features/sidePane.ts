@@ -23,8 +23,10 @@ import {
   onResync,
   runningTurnIndex,
   runningUserRow,
+  setLiveVisible,
 } from "./live";
-import { agentStatus, openSession, refreshSessions, renderSessions } from "./sessions";
+import { agentStatus, openSession, refreshSessions } from "./sessions";
+import { sessionActivityChanged } from "../core/sessionActivity";
 import { formatElapsed } from "./workingBar";
 import { createAgentTab, loadAgent, paintHead } from "./sidePane/agentTab";
 import { clip, errorText } from "./sidePane/utils";
@@ -35,15 +37,7 @@ import { newWebTab, normalizeWebUrl, setWebStatus, webHost } from "./sidePane/we
 import { navigateBrowser, newBrowserTab, stopBrowserPick, updateBrowserToolbar } from "./sidePane/browserTab";
 import { loadChangeDiff, newChangesTab, paintChangesTab } from "./sidePane/changesTab";
 import { wireSplitResize } from "./sidePane/splitResize";
-import {
-  type ChangeTotal,
-  clearChangeTotals,
-  dropLiveTotal,
-  paintTurnMarker,
-  retainChangeTotals,
-  runningTurn,
-  turnTotal,
-} from "./sidePane/changeMarkers";
+import { type ChangeTotal, paintTurnMarker, runningTurn, turnTotal } from "./sidePane/changeMarkers";
 
 export type { WebTab } from "./sidePane/types";
 import type {
@@ -122,7 +116,6 @@ export function activateIDEFile(): void {
 }
 
 function activateIDEPage(key: string): void {
-  window.dispatchEvent(new Event("paladin:ide-hide-explorer"));
   ideBrowserKey = key;
   window.dispatchEvent(new CustomEvent("paladin:ide-browser-active", { detail: true }));
   render();
@@ -192,7 +185,6 @@ export function setIDETerminalMode(on: boolean): void {
   const set = currentSet();
   const selected = activeTab(set);
   if (on && selected && isBrowserPage(selected) && paneOpen) {
-    window.dispatchEvent(new Event("paladin:ide-hide-explorer"));
     paneOpen = false;
     ideBrowserKey = selected.key;
     window.dispatchEvent(new CustomEvent("paladin:ide-browser-active", { detail: true }));
@@ -286,7 +278,7 @@ function openBrowserTab(sessionId: string, url = ""): void {
     set.active = tab.key;
     pendingBrowserSessions.add(sessionId);
   }
-  renderSessions();
+  sessionActivityChanged(sessionId);
 }
 
 // openPersonalBrowser is what the user's own Browser choices open: a tab in
@@ -338,7 +330,7 @@ function browserEvent(raw: unknown): void {
       tabSet.tabs = tabSet.tabs.filter((t) => t !== tab);
       tab.body.remove();
     }
-    renderSessions();
+    sessionActivityChanged(e.sessionId);
   } else if (e.event === "browser/navigated" && e.url) {
     if (tab.url && tab.url !== e.url) stopBrowserPick(tab);
     tab.url = e.url;
@@ -355,8 +347,6 @@ function paintChangesHeader(data: SessionChanges | undefined): void {
 }
 
 let changeRequest = 0;
-// The last counts read for each turn, so a refresh can repaint at once.
-const knownTotals = new Map<string, Map<number, ChangeTotal>>();
 let floatingChange: { sessionId: string; turn: number } | null = null;
 
 export function hideLiveChanges(sessionId: string): void {
@@ -395,7 +385,6 @@ function paintLiveChanges(
 let toolChangeTimer = 0;
 let toolChangePending: { sessionId: string; liveRow: HTMLElement | null; callId?: string } | null = null;
 export function noteToolChange(sessionId: string, liveRow: HTMLElement | null | undefined, callId?: string): void {
-  dropLiveTotal(sessionId);
   toolChangePending = { sessionId, liveRow: liveRow ?? null, callId };
   if (toolChangeTimer) return;
   toolChangeTimer = window.setTimeout(() => {
@@ -420,16 +409,16 @@ export async function refreshChanges(
     const data = await api.sessionChanges(sessionId, null);
     changesCache.set(sessionId, data);
     if (sessionId !== state.sessionId || request !== changeRequest) return;
-    retainChangeTotals(sessionId, data.turns);
     paintChangesHeader(data);
     window.dispatchEvent(new CustomEvent("paladin:changes-updated", { detail: { sessionId, data } }));
     const byTurn = new Map(data.turns.map((turn) => [turn.turn, turn.files]));
-    // Paint everything the change list alone can show right away, with the
-    // counts last known for each turn, then fill in fresh counts once the
-    // per-file diffs have been read. Waiting for them first held back the
-    // live marker and the open Changes tab behind one diff request per file.
-    const known = knownTotals.get(sessionId) ?? new Map<number, ChangeTotal>();
-    knownTotals.set(sessionId, known);
+    // Each file's line counts come with the change list, so every marker
+    // paints at once; there is no per-file diff to wait for.
+    const known = new Map<number, ChangeTotal>();
+    for (const turn of data.turns) {
+      const total = turnTotal(turn);
+      if (total) known.set(turn.turn, total);
+    }
     const paintAll = (): void => {
       const activeRow = runningUserRow(sessionId);
       const sameLiveRow = !liveRow || !activeRow || liveRow === activeRow;
@@ -459,13 +448,6 @@ export async function refreshChanges(
     paintAll();
     const tab = tabsFor(sessionId).find((t): t is ChangesTab => t.kind === "changes");
     if (tab) paintChangesTab(tab, data);
-    const fresh = await Promise.all(
-      data.turns.map(async (turn) => [turn.turn, await turnTotal(sessionId, turn)] as const),
-    );
-    if (sessionId !== state.sessionId || request !== changeRequest) return;
-    known.clear();
-    for (const [turn, total] of fresh) if (total) known.set(turn, total);
-    paintAll();
   } catch {
     if (sessionId === state.sessionId && request === changeRequest) paintChangesHeader(undefined);
   }
@@ -696,9 +678,17 @@ export function closeWebTabsForUrl(url: string): void {
   }
 }
 
-function modalCoveringPage(): boolean {
+function modalCoveringPage(surface: HTMLElement | null): boolean {
   const explorer = document.querySelector<HTMLElement>(".ide-explorer");
-  if (explorer && getComputedStyle(explorer).visibility !== "hidden") return true;
+  if (explorer && getComputedStyle(explorer).visibility !== "hidden") {
+    // The explorer stays open until its button is pressed, so it is often on
+    // screen beside the page, as a column of the IDE. Only a drawer that
+    // floats over the page (or one whose page cannot be measured) hides it.
+    if (!surface) return true;
+    const a = explorer.getBoundingClientRect();
+    const b = surface.getBoundingClientRect();
+    if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) return true;
+  }
   return ["settingsModal", "sessionModal", "confirmModal", "siteModal", "askModal"].some((id) => {
     const el = document.getElementById(id);
     return el && !el.classList.contains("hidden");
@@ -901,7 +891,7 @@ function nativeTarget(): { web: WebTab | null; browser: BrowserTab | null; surfa
 }
 
 function pageCovered(surface: HTMLElement | null): boolean {
-  return modalCoveringPage() || (!!surface && overlayOver(surface));
+  return modalCoveringPage(surface) || (!!surface && overlayOver(surface));
 }
 
 function showStill(surface: HTMLElement, data: string): void {
@@ -1170,10 +1160,10 @@ export function autoOpenChildTabs(): void {
 }
 
 // paintAgentTabs refreshes the heads of the agent tabs on screen.
-export function paintAgentTabs(): void {
+export function paintAgentTabs(ids?: ReadonlySet<string>): void {
   if (!state.sessionId) return;
   for (const tab of tabsFor(state.sessionId)) {
-    if (tab.kind === "agent") paintHead(tab);
+    if (tab.kind === "agent" && (!ids || ids.has(tab.agentId))) paintHead(tab);
   }
   if (paneOpen) paintTabs();
 }
@@ -1317,6 +1307,7 @@ function render(): void {
     // Every page body was just appended above, so a page that is active in the
     // pane must be shown even if Browser mode had been holding it.
     tab.body.hidden = !paneOpen || tab.key !== set.active;
+    if (tab.kind === "agent") setLiveVisible(tab.agentId, !tab.body.hidden && appMode() !== "browser");
     if (isBrowserPage(tab) && !tab.body.hidden && tab.body.parentElement === bodyEl) {
       tab.body.style.display = "";
     }
@@ -1450,7 +1441,7 @@ function closeTab(key: string, dropBrowser = true, _sessionId = visibleSessionId
   if (removed.kind === "browser") {
     pendingBrowserSessions.delete(removed.sessionId);
     stopBrowserPick(removed);
-    renderSessions();
+    sessionActivityChanged(removed.sessionId);
   }
   if (removed.kind === "agent") {
     if (removed.loading) abortAttach(removed.agentId);
@@ -1486,8 +1477,6 @@ function closeTab(key: string, dropBrowser = true, _sessionId = visibleSessionId
 // tab, in any set, showing one of them: their DOM and live rows go too.
 export function disposeSidePanes(ids: string[]): void {
   const gone = new Set(ids);
-  clearChangeTotals(ids);
-  for (const id of ids) knownTotals.delete(id);
   for (const id of ids) {
     changesCache.delete(id);
     pendingBrowserSessions.delete(id);

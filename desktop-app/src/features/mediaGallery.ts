@@ -180,6 +180,13 @@ export function mountImage(target: HTMLElement, sessionId: string, path: string,
         image.src = data;
       })
       .catch(() => {
+        if (target.classList.contains("generated-image")) {
+          const unavailable = document.createElement("span");
+          unavailable.className = "generated-image-unavailable";
+          unavailable.textContent = "Image preview unavailable. The saved file may have moved or changed.";
+          button.replaceWith(unavailable);
+          return;
+        }
         button.remove();
         if (target.classList.contains("user-images")) updateImageStrip(target);
       });

@@ -1,20 +1,21 @@
 // live.ts keeps every session's turns live at once. The sidecar runs
 // turns in the background and publishes their events for all sessions;
-// this module routes them by session into per-session live roots that
-// stay mounted while the session is on screen and keep updating,
-// detached, while it is not. Opening a session re-attaches: persisted
+// this module routes them into per-session data buffers. Only shown
+// surfaces build and update chat rows. Opening a session re-attaches: persisted
 // history from the sidecar plus whatever is still running or queued.
 
 import * as api from "../core/api";
 import { inputEl, messagesEl, pauseBtn, sendBtn, statusDetailEl, steerBtn } from "../core/dom";
 import { state } from "../core/state";
-import type { Approval, AttachSnapshot, ToolInfo, TurnEvent, TurnInfo } from "../core/types";
+import { sessionActivityChanged } from "../core/sessionActivity";
+import type { Approval, AttachSnapshot, MessageInfo, ToolInfo, TurnEvent, TurnInfo } from "../core/types";
 import { setStatus } from "../ui/status";
 import { toast } from "../ui/toast";
 import { escapeHtml } from "../core/format";
 import { createTurn, dismissGreeting, followTail, scrollToBottom, mountLinkCards } from "./chatView";
 import { mountImage, mountUserAttachments, mountUserImage, registerImage } from "./mediaGallery";
 import { TurnView } from "./turnView";
+import { isCodexSession } from "../adapters/codex/workGroup";
 import { handleAskToolEvent } from "./ask";
 import { handleTodoToolEvent, refreshTodos } from "./todos";
 import { refreshUsage, scheduleUsageRefresh } from "./usage";
@@ -28,6 +29,7 @@ import { createTurnStats } from "./turnStats";
 import { foldBody, foldWork } from "./workedFold";
 import { paintProtection } from "./snapshotProtection";
 import { PHASE_TEXT, formatElapsed, workingLabel, workingStatus, type WorkingPhase } from "./workingBar";
+import { appMode } from "./appMode";
 
 export type LiveBadge = "" | "running" | "queued" | "done" | "error" | "input" | "approval";
 
@@ -39,6 +41,10 @@ type Entry = {
   running: TurnInfo | null;
   queued: TurnInfo[];
   views: Map<string, TurnView>;
+  landed: Map<string, { view: TurnView; turn: TurnInfo; user: HTMLElement | null }>;
+  paintCallbacks: (() => void)[];
+  showing: boolean;
+  userExtras: Map<string, { protection?: TurnEvent["protection"]; attachments?: MessageInfo["attachments"] }>;
   users: Map<string, HTMLElement>;
   // Outcome badge for a session finished while not on screen.
   badge: "" | "done" | "error";
@@ -60,15 +66,13 @@ type Entry = {
   lastUsed: number;
 };
 
-// MAX_IDLE_ENTRIES bounds detached live roots kept in memory. A root
-// holds every row that streamed while the session was off screen; only
-// the visible session and a handful of recent ones need to stay hot.
+// MAX_IDLE_ENTRIES bounds detached rows and completed-turn backlogs kept
+// in memory. Only a handful of recent sessions need to stay hot.
 const MAX_IDLE_ENTRIES = 12;
 
 const entries = new Map<string, Entry>();
 const defaultPlaceholder = inputEl.placeholder;
 let wired = false;
-let sidebarQueued = false;
 
 function entry(sessionId: string): Entry {
   let e = entries.get(sessionId);
@@ -82,6 +86,10 @@ function entry(sessionId: string): Entry {
       running: null,
       queued: [],
       views: new Map(),
+      landed: new Map(),
+      paintCallbacks: [],
+      showing: false,
+      userExtras: new Map(),
       users: new Map(),
       badge: "",
       asks: new Map(),
@@ -102,9 +110,9 @@ function entry(sessionId: string): Entry {
 }
 
 // trimIdleEntries drops detached roots that are idle: no turn, no
-// queued work, no pending question or approval and no unread outcome
-// badge. Roots still mounted (main view or a side-pane tab) are never
-// touched, and reopening a dropped session rebuilds it from history.
+// queued work, no pending question or approval. Unread badges survive
+// row eviction. Mounted roots are never touched; reopening a dropped
+// session rebuilds its rows from history.
 function trimIdleEntries(): void {
   const idle: Entry[] = [];
   for (const e of entries.values()) {
@@ -114,18 +122,21 @@ function trimIdleEntries(): void {
       e.queued.length > 0 ||
       e.asks.size > 0 ||
       e.approvals.size > 0 ||
-      e.badge !== "" ||
       e.attaching
     ) {
       continue;
     }
-    idle.push(e);
+    if (e.root.childElementCount || e.landed.size || !e.badge) idle.push(e);
   }
   if (idle.length <= MAX_IDLE_ENTRIES) return;
   idle.sort((a, b) => a.lastUsed - b.lastUsed);
   for (const e of idle.slice(0, idle.length - MAX_IDLE_ENTRIES)) {
     e.root.remove();
-    entries.delete(e.sessionId);
+    e.root.replaceChildren();
+    e.landed.clear();
+    e.paintCallbacks = [];
+    e.userExtras.clear();
+    if (!e.badge) entries.delete(e.sessionId);
   }
 }
 
@@ -133,36 +144,35 @@ function visible(sessionId: string): boolean {
   return !!sessionId && sessionId === state.sessionId;
 }
 
+function canDisplay(e: Entry): boolean {
+  if (document.visibilityState === "hidden") return false;
+  if (!visible(e.sessionId)) return e.showing && e.root.isConnected;
+  return (
+    appMode() !== "browser" &&
+    !(appMode() === "ide" && document.getElementById("agentSplit")?.classList.contains("ide-agent-hidden"))
+  );
+}
+
 function titleOf(sessionId: string): string {
   return state.sessions.find((s) => s.sessionId === sessionId)?.title || sessionId.slice(0, 8);
 }
 
-// The session list is rebuilt at most once per SIDEBAR_MS: every tool event of
-// every running session asks for it, and each rebuild walks all sessions.
-const SIDEBAR_MS = 100;
-let sidebarAt = 0;
-function sidebar(): void {
-  if (sidebarQueued) return;
-  sidebarQueued = true;
-  const run = (): void => {
-    sidebarQueued = false;
-    sidebarAt = performance.now();
-    renderSessions();
-  };
-  const wait = SIDEBAR_MS - (performance.now() - sidebarAt);
-  if (wait <= 0) queueMicrotask(run);
-  else window.setTimeout(run, wait);
+function sidebar(sessionId?: string): void {
+  if (sessionId) sessionActivityChanged(sessionId);
+  else for (const id of entries.keys()) sessionActivityChanged(id);
 }
 
 // mount puts the visible session's live rows on screen (after history).
 function mount(e: Entry): void {
   // The root may sit in a side-pane tab; the main view takes it back.
-  if (!visible(e.sessionId) || e.root.parentElement === messagesEl) return;
+  if (!visible(e.sessionId) || !canDisplay(e)) return;
+  e.showing = true;
+  prepareRows(e);
   if (e.root.childElementCount > 0) {
     dismissGreeting();
   }
-  messagesEl.append(e.root);
-  for (const view of e.views.values()) view.repaint();
+  if (e.root.parentElement !== messagesEl) messagesEl.append(e.root);
+  repaintLive(e.sessionId);
   trimIdleEntries();
 }
 
@@ -172,7 +182,38 @@ function mount(e: Entry): void {
 export function repaintLive(sessionId: string): void {
   const e = entries.get(sessionId);
   if (!e) return;
+  if (e.root.isConnected) e.showing = true;
+  if (!canDisplay(e)) return;
+  e.showing = true;
+  prepareRows(e);
+  for (const { view } of e.landed.values()) view.repaint();
   for (const view of e.views.values()) view.repaint();
+  for (const { view, turn, user } of e.landed.values()) paintFinishedTurn(e, turn, view, user, turn.error || null);
+  e.landed.clear();
+  for (const callback of e.paintCallbacks.splice(0)) callback();
+}
+
+export function setLiveVisible(sessionId: string, showing: boolean): void {
+  const e = entries.get(sessionId);
+  if (!e || visible(sessionId)) return;
+  e.showing = showing;
+  if (showing) repaintLive(sessionId);
+}
+
+// Only mounted surfaces materialize rows. Background turns keep their user,
+// queue and turn payloads as data until a view explicitly joins them.
+function prepareRows(e: Entry): void {
+  if (!canDisplay(e)) return;
+  for (const item of e.landed.values()) {
+    if (!item.user && !item.turn.resume) item.user = createUserRow(e, item.turn);
+    const wrapper = item.view.wrapper;
+    if (wrapper.parentElement !== e.root) {
+      if (item.user) item.user.after(wrapper);
+      else e.root.insertBefore(wrapper, firstQueued(e));
+    }
+  }
+  if (e.running) startTurn(e, e.running);
+  for (const turn of e.queued) if (!e.users.has(turn.turnId) && !turn.resume) e.root.append(queuedRow(e, turn));
 }
 
 // liveBadge is the sidebar indicator for a session.
@@ -208,7 +249,11 @@ export function liveRoot(sessionId: string): HTMLElement {
 // detachLiveRoot takes a session's live rows out of whatever view shows them,
 // without creating the entry just to remove it.
 export function detachLiveRoot(sessionId: string): void {
-  entries.get(sessionId)?.root.remove();
+  const e = entries.get(sessionId);
+  if (e) {
+    e.showing = false;
+    e.root.remove();
+  }
 }
 
 // settleJobs reconciles a session's visible command cards against the jobs
@@ -310,6 +355,8 @@ function promote(row: HTMLElement): void {
 function newView(e: Entry): TurnView {
   return new TurnView({
     sessionId: e.sessionId,
+    harness: isCodexSession(e.sessionId) ? "codex" : "",
+    mounted: () => e.root.isConnected && canDisplay(e),
     visible: () => visible(e.sessionId),
     tool: (tool) => onTool(e, tool),
   });
@@ -325,12 +372,12 @@ function onTool(e: Entry, tool: ToolInfo): void {
         handleAskToolEvent(e.sessionId, tool);
       } else {
         e.asks.set(tool.id, tool);
-        sidebar();
+        sidebar(e.sessionId);
       }
     } else {
       e.asks.delete(tool.id);
       handleAskToolEvent(e.sessionId, tool);
-      sidebar();
+      sidebar(e.sessionId);
     }
   }
   if (tool.name === "todo" && visible(e.sessionId)) {
@@ -360,17 +407,18 @@ function startTurn(e: Entry, turn: TurnInfo): TurnView {
   let anchor: HTMLElement | null = e.users.get(turn.turnId) ?? null;
   if (anchor) {
     promote(anchor);
-  } else if (!turn.resume) {
-    anchor = createTurn("user", turn.display || turn.message, { skill: turn.skill ?? null }).wrapper;
-    anchor.dataset.turnId = turn.turnId;
+  } else if (!turn.resume && canDisplay(e)) {
+    anchor = createUserRow(e, turn);
     e.users.set(turn.turnId, anchor);
     e.root.insertBefore(anchor, firstQueued(e));
   }
-  if (anchor) mountUserAttachments(anchor, e.sessionId, turn.attachments);
+  if (anchor && canDisplay(e)) mountUserAttachments(anchor, e.sessionId, turn.attachments);
   let view = e.views.get(turn.turnId);
   if (!view) {
     view = newView(e);
     e.views.set(turn.turnId, view);
+  }
+  if (canDisplay(e) && view.wrapper.parentElement !== e.root) {
     if (anchor) {
       anchor.after(view.wrapper);
     } else {
@@ -378,6 +426,18 @@ function startTurn(e: Entry, turn: TurnInfo): TurnView {
     }
   }
   return view;
+}
+
+function createUserRow(e: Entry, turn: TurnInfo): HTMLElement {
+  const row = createTurn("user", turn.display || turn.message, { skill: turn.skill ?? null }).wrapper;
+  row.dataset.turnId = turn.turnId;
+  if (turn.index !== undefined) row.dataset.turnIndex = String(turn.index);
+  e.root.insertBefore(row, firstQueued(e));
+  mountUserAttachments(row, e.sessionId, turn.attachments);
+  const extra = e.userExtras.get(turn.turnId);
+  if (extra?.protection) paintProtection(row, extra.protection);
+  if (extra?.attachments) mountUserAttachments(row, e.sessionId, extra.attachments);
+  return row;
 }
 
 function firstQueued(e: Entry): HTMLElement | null {
@@ -392,7 +452,7 @@ function apply(e: Entry, ev: TurnEvent): void {
       if (!e.queued.some((q) => q.turnId === turn.turnId)) {
         e.queued.push(turn);
       }
-      if (!e.users.has(turn.turnId) && !turn.resume) {
+      if (canDisplay(e) && !e.users.has(turn.turnId) && !turn.resume) {
         e.root.append(queuedRow(e, turn));
       }
       if (visible(e.sessionId)) {
@@ -400,7 +460,7 @@ function apply(e: Entry, ev: TurnEvent): void {
         followTail();
         syncComposer();
       }
-      sidebar();
+      sidebar(e.sessionId);
       return;
     }
     case "turn/start": {
@@ -413,7 +473,7 @@ function apply(e: Entry, ev: TurnEvent): void {
         setStatus("thinking…", "busy");
         syncComposer();
       }
-      sidebar();
+      sidebar(e.sessionId);
       return;
     }
     case "turn/done": {
@@ -422,8 +482,9 @@ function apply(e: Entry, ev: TurnEvent): void {
       return;
     }
     case "chat/protection": {
+      if (ev.protection) e.userExtras.set(ev.turnId, { ...e.userExtras.get(ev.turnId), protection: ev.protection });
       const row = e.users.get(ev.turnId);
-      if (row && ev.protection) paintProtection(row, ev.protection);
+      if (row && ev.protection && canDisplay(e)) paintProtection(row, ev.protection);
       const view = e.views.get(ev.turnId);
       if (view) view.lastSeq = Math.max(view.lastSeq, ev.seq || 0);
       return;
@@ -432,7 +493,7 @@ function apply(e: Entry, ev: TurnEvent): void {
       const view = e.views.get(ev.turnId);
       view?.apply(ev);
       if (e.running?.turnId === ev.turnId && track(e, ev)) {
-        sidebar();
+        sidebar(e.sessionId);
         if (visible(e.sessionId)) paintWorking();
       }
     }
@@ -496,7 +557,7 @@ function noteApproval(e: Entry, ap: Approval | undefined): boolean {
   e.awaitingHint = false;
   if (ap.state === "pending") e.approvals.set(ap.id, ap);
   else e.approvals.delete(ap.id);
-  sidebar();
+  sidebar(e.sessionId);
   return true;
 }
 
@@ -569,7 +630,7 @@ function finishTurn(e: Entry, turn: TurnInfo): void {
     e.users.get(turn.turnId)?.remove();
     e.users.delete(turn.turnId);
     if (shown) syncComposer();
-    sidebar();
+    sidebar(e.sessionId);
     return;
   }
   e.running = null;
@@ -583,56 +644,17 @@ function finishTurn(e: Entry, turn: TurnInfo): void {
     handleAskToolEvent(e.sessionId, { ...ask, status: "failed" });
     e.asks.delete(id);
   }
-  const view = e.views.get(turn.turnId);
-  const userRow = e.users.get(turn.turnId);
+  const view = e.views.get(turn.turnId) ?? newView(e);
+  const userRow = e.users.get(turn.turnId) ?? null;
   e.views.delete(turn.turnId);
   e.users.delete(turn.turnId);
-  const failure = view ? view.finish(turn) : turn.error || null;
-  // The turn's working folds into "Worked for …" once it ends cleanly; a
-  // stopped or failed turn keeps everything it drew.
-  if (view && !failure && !turn.cancelled && !turn.stopped && foldWork(view.wrapper, turn.stats) && shown) followTail();
-  if (view && turn.reply) mountLinkCards(view.wrapper, turn.reply);
-  if (view && turn.persisted)
-    void api
-      .sessionImages(e.sessionId, null)
-      .then((seen) => {
-        for (const image of seen.images) registerImage(e.sessionId, image.path);
-        if (userRow) {
-          for (const image of seen.images) {
-            if (image.index !== seen.latestUser || image.role !== "user") continue;
-            if (hasImage(userRow, image.path)) continue;
-            mountUserImage(userRow, e.sessionId, image.path, image.name ?? "");
-          }
-        }
-        if (!view) return;
-        for (const image of seen.images) {
-          if (image.index <= seen.latestUser || image.role === "user") continue;
-          if (hasImage(view.wrapper, image.path)) continue;
-          mountImage(foldBody(view.wrapper) ?? view.wrapper, e.sessionId, image.path, "Browser screenshot");
-        }
-      })
-      .catch(() => {});
-  if (failure) {
-    const err = createTurn("error", failure.startsWith("Error") ? failure : `Error: ${failure}`).wrapper;
-    if (view?.wrapper.isConnected || view?.wrapper.parentElement) {
-      view.wrapper.after(err);
-    } else {
-      e.root.insertBefore(err, firstQueued(e));
-    }
-    if (turn.skill && /not found: skill/i.test(failure)) {
-      refreshSkillsCache();
-    }
-  }
-  // The turn's cost closes its rows; queued turns stay below it.
-  if (turn.stats) {
-    e.root.insertBefore(createTurnStats(turn.stats), firstQueued(e));
-  }
-  // A live row learns its transcript position only when the turn is
-  // persisted; that is what lets the changes card attach to it.
-  if (turn.index !== undefined && userRow) userRow.dataset.turnIndex = String(turn.index);
+  const painting = view.canPaint();
+  const failure = view.finish(turn);
+  if (painting) paintFinishedTurn(e, turn, view, userRow, failure);
+  else e.landed.set(turn.turnId, { view, turn, user: userRow });
   const quiet = turn.cancelled || turn.stopped;
   if (shown) {
-    void refreshChanges(e.sessionId, userRow);
+    if (canDisplay(e)) void refreshChanges(e.sessionId, userRow);
     e.badge = "";
     if (failure) {
       setStatus(failure, "error");
@@ -644,18 +666,81 @@ function finishTurn(e: Entry, turn: TurnInfo): void {
       statusDetailEl.textContent = "READY";
     }
     syncComposer();
-    // Tokens bill even on failed turns; that one read is immediate so
-    // the header pill updates with the turn. Budget/todos/worktree are
-    // coalesced into one refresh instead of a burst of RPCs.
     void refreshUsage();
     scheduleTurnMeta();
   } else if (!quiet && !turn.parentSessionId) {
-    // A subagent's outcome goes to its parent agent, which reports it.
     e.badge = failure ? "error" : "done";
-    const what = failure ? "failed" : "finished";
-    toast(`“${titleOf(e.sessionId)}” ${what}`, failure ? "error" : "ok");
+    toast(`“${titleOf(e.sessionId)}” ${failure ? "failed" : "finished"}`, failure ? "error" : "ok");
   }
+  sidebar(e.sessionId);
   scheduleRefreshSessions();
+  trimIdleEntries();
+}
+
+function paintFinishedTurn(
+  e: Entry,
+  turn: TurnInfo,
+  view: TurnView,
+  userRow: HTMLElement | null,
+  failure: string | null,
+): void {
+  const shown = visible(e.sessionId);
+  // The turn's working folds into "Worked for …" once it ends cleanly; a
+  // stopped or failed turn keeps everything it drew.
+  if (view && !failure && !turn.cancelled && !turn.stopped && foldWork(view.wrapper, turn.stats) && shown) followTail();
+  if (view && turn.reply) mountLinkCards(view.wrapper, turn.reply);
+  if (view && turn.persisted)
+    void api
+      .sessionImages(e.sessionId, null)
+      .then((seen) => {
+        const paint = (): void => {
+          const userIndex = turn.index ?? seen.latestUser;
+          let nextUser = seen.latestUser > userIndex ? seen.latestUser : Infinity;
+          for (const row of Array.from(e.root.querySelectorAll<HTMLElement>(":scope > [data-turn-index]"))) {
+            const index = Number(row.dataset.turnIndex);
+            if (index > userIndex) nextUser = Math.min(nextUser, index);
+          }
+          for (const image of seen.images) registerImage(e.sessionId, image.path);
+          if (userRow) {
+            for (const image of seen.images) {
+              if (image.index !== userIndex || image.role !== "user") continue;
+              if (hasImage(userRow, image.path)) continue;
+              mountUserImage(userRow, e.sessionId, image.path, image.name ?? "");
+            }
+          }
+          for (const image of seen.images) {
+            if (image.index <= userIndex || image.index >= nextUser || image.role === "user") continue;
+            if (hasImage(view.wrapper, image.path)) continue;
+            mountImage(foldBody(view.wrapper) ?? view.wrapper, e.sessionId, image.path, "Browser screenshot");
+          }
+        };
+        if (canDisplay(e) && e.root.isConnected) paint();
+        else e.paintCallbacks.push(paint);
+      })
+      .catch(() => {});
+  let after = view.wrapper.parentElement ? view.wrapper : userRow;
+  if (failure) {
+    const err = createTurn("error", failure.startsWith("Error") ? failure : `Error: ${failure}`).wrapper;
+    if (view?.wrapper.isConnected || view?.wrapper.parentElement) {
+      view.wrapper.after(err);
+    } else {
+      e.root.insertBefore(err, firstQueued(e));
+    }
+    after = err;
+    if (turn.skill && /not found: skill/i.test(failure)) {
+      refreshSkillsCache();
+    }
+  }
+  // The turn's cost closes its rows; queued turns stay below it.
+  if (turn.stats) {
+    const stats = createTurnStats(turn.stats);
+    if (after) after.after(stats);
+    else e.root.insertBefore(stats, firstQueued(e));
+  }
+  // A live row learns its transcript position only when the turn is
+  // persisted; that is what lets the changes card attach to it.
+  if (turn.index !== undefined && userRow) userRow.dataset.turnIndex = String(turn.index);
+  e.userExtras.delete(turn.turnId);
 }
 
 // scheduleTurnMeta refreshes the budget, todos and worktree chip once
@@ -686,8 +771,8 @@ export function noteSubmitted(info: TurnInfo): void {
 
 // Show submitted attachments even if the turn event arrived before the reply.
 export function showSentAttachments(info: TurnInfo, attachments: api.SessionAttachment[], paths: string[]): void {
-  const row = entry(info.sessionId).users.get(info.turnId);
-  if (!row) return;
+  const e = entry(info.sessionId);
+  const row = e.users.get(info.turnId);
   const files = paths.map((path) => ({
     id: "",
     name:
@@ -699,7 +784,9 @@ export function showSentAttachments(info: TurnInfo, attachments: api.SessionAtta
     size: 0,
     mimeType: "",
   }));
-  mountUserAttachments(row, info.sessionId, [...attachments, ...files]);
+  const all = [...attachments, ...files];
+  e.userExtras.set(info.turnId, { ...e.userExtras.get(info.turnId), attachments: all });
+  if (row && canDisplay(e)) mountUserAttachments(row, info.sessionId, all);
 }
 
 function onEvent(ev: TurnEvent): void {
@@ -811,6 +898,8 @@ export function abortAttach(sessionId: string): void {
 // already been rendered), mounts them, and replays buffered events.
 export function finishAttach(sessionId: string, snap: AttachSnapshot): void {
   const e = entry(sessionId);
+  e.landed.clear();
+  e.paintCallbacks = [];
   const keep: HTMLElement[] = [];
   const live = snap.turn && snap.turn.state === "running" ? snap.turn : null;
   // Rows of turns that already landed in history are dropped.
@@ -829,11 +918,8 @@ export function finishAttach(sessionId: string, snap: AttachSnapshot): void {
     }
     let view = e.views.get(live.turnId);
     let user = e.users.get(live.turnId) ?? null;
+    if (!live.resume && !user) user = createUserRow(e, live);
     if (!view) {
-      if (!live.resume && !user) {
-        user = createTurn("user", live.display || live.message, { skill: live.skill ?? null }).wrapper;
-        user.dataset.turnId = live.turnId;
-      }
       if (user) promote(user);
       view = newView(e);
       e.views.set(live.turnId, view);
@@ -890,7 +976,8 @@ export function finishAttach(sessionId: string, snap: AttachSnapshot): void {
     void refreshChanges(sessionId);
   }
   syncComposer();
-  sidebar();
+  if (shown) renderSessions();
+  sidebar(e.sessionId);
 }
 
 // clearLanded drops rows of finished turns from the visible session
@@ -898,6 +985,8 @@ export function finishAttach(sessionId: string, snap: AttachSnapshot): void {
 export function clearLanded(sessionId: string): void {
   const e = entries.get(sessionId);
   if (!e) return;
+  e.landed.clear();
+  e.paintCallbacks = [];
   const keep = new Set<Node>();
   for (const v of e.views.values()) keep.add(v.wrapper);
   for (const u of e.users.values()) keep.add(u);
@@ -942,6 +1031,23 @@ export function initLive(open: (sessionId: string) => void, refresh: (sessionId:
   wired = true;
   reopen = open;
   reattach = refresh;
+  const mountMain = (): void => {
+    if (state.sessionId) {
+      const e = entries.get(state.sessionId);
+      if (e) mount(e);
+    }
+  };
+  for (const event of ["paladin:app-mode-changed", "paladin:ide-show-agent", "paladin:ide-toggle-agent"]) {
+    window.addEventListener(event, () => queueMicrotask(mountMain));
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") return;
+    if (state.sessionId) {
+      const e = entries.get(state.sessionId);
+      if (e) mount(e);
+    }
+    for (const e of entries.values()) if (e.showing && e.root.isConnected) repaintLive(e.sessionId);
+  });
   // An answer to an agent's question may have started a turn the view should show.
   window.addEventListener("paladin:turn-submitted", (event) => noteSubmitted((event as CustomEvent<TurnInfo>).detail));
   try {

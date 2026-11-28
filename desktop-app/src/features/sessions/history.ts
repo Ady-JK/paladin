@@ -11,6 +11,8 @@ import { ToolRun } from "../toolRun";
 import { mountImage, mountUserAttachments, registerImage } from "../mediaGallery";
 import { paintProtection } from "../snapshotProtection";
 import { createQuestionCard } from "../../adapters/agentQuestion";
+import { CodexWorkGroup, isCodexSession } from "../../adapters/codex/workGroup";
+import { createGeneratedImage } from "../../adapters/codex/generatedImage";
 
 // buildHistory appends a persisted transcript's rows to container.
 // Rows of a session the user cannot rewind here get no revert button.
@@ -23,6 +25,20 @@ export function buildHistory(
   let agentBody: HTMLElement | null = null;
   // run is the open group of consecutive calls; any text closes it.
   let run: ToolRun | null = null;
+  const codex = isCodexSession(sessionId);
+  let work: CodexWorkGroup | null = null;
+  const appendWork = (el: HTMLElement): CodexWorkGroup | null => {
+    if (!codex) {
+      agentBody!.append(el);
+      return null;
+    }
+    if (!work) {
+      work = new CodexWorkGroup();
+      agentBody!.append(work.el);
+    }
+    work.body.append(el);
+    return work;
+  };
   // pendingStats closes the previous user turn: its summary row goes
   // just before the next user row (or at the end of the last turn).
   let pendingStats: HTMLElement | null = null;
@@ -47,6 +63,7 @@ export function buildHistory(
     agentStats = undefined;
     agentIncomplete = false;
     run = null;
+    work = null;
   };
 
   const openAgent = (text: string): void => {
@@ -59,6 +76,7 @@ export function buildHistory(
   const pushAgentText = (text: string): void => {
     if (text.trim()) {
       run = null;
+      work = null;
     }
     if (!agentBody) {
       openAgent(text);
@@ -75,21 +93,30 @@ export function buildHistory(
     if (!agentBody) {
       openAgent("");
     }
+    if (codex && tool.name === "image_generation") {
+      agentBody!.append(createGeneratedImage(sessionId, tool));
+      run = null;
+      work = null;
+      return;
+    }
     if (tool.name === "agent_question") {
       agentBody!.append(createQuestionCard(sessionId, tool));
       run = null;
+      work = null;
       return;
     }
     if (tool.name === "report_findings" || tool.name === "visual") {
       agentBody!.append(tool.name === "visual" ? createVisualCard(tool) : createFindingsCard(sessionId, tool));
       run = null;
+      work = null;
       return;
     }
     if (!run) {
       run = new ToolRun();
-      agentBody!.append(run.el);
+      appendWork(run.el);
     }
     run.upsert(tool);
+    work?.update(tool);
   };
 
   for (const [index, message] of history.entries()) {
@@ -120,13 +147,14 @@ export function buildHistory(
         openAgent("");
       }
       run = null;
-      agentBody!.append(createThinkingBlock(message.content, false));
+      appendWork(createThinkingBlock(message.content, false))?.thought();
     } else if (message.role === "assistant") {
       pushAgentText(message.content);
     } else if (compaction) {
       // Divider where older context was summarized; later agent text
       // and tools append below it.
       run = null;
+      work = null;
       const label = message.compaction ? compactionText({ phase: "done", ...message.compaction }) : "Context compacted";
       const divider = createCompactionDivider(label, message.content);
       if (endedTurn) {

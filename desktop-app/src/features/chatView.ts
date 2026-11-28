@@ -1,6 +1,7 @@
 // chatView.ts renders the conversation turns.
 
-import { chatViewEl, inputEl, jumpLatestEl, messagesEl } from "../core/dom";
+import { $, chatViewEl, inputEl, jumpLatestEl, jumpStartEl, messagesEl } from "../core/dom";
+import { icon } from "../icons";
 import { approxTokens, escapeHtml, renderMarkdown, renderText, shortPath } from "../core/format";
 import { state } from "../core/state";
 import type { CompactionInfo, RetryInfo, Turn } from "../core/types";
@@ -160,6 +161,9 @@ export function initMessageLinks(): void {
 
 export function mountLinkCards(target: HTMLElement, text: string): void {
   const urls = [...new Set(text.match(/https?:\/\/[^\s<>)\]]+/g) ?? [])].slice(0, 4);
+  const links = document.createElement("div");
+  links.className = "session-links";
+  links.setAttribute("aria-label", "Website references");
   for (const raw of urls) {
     let url: URL;
     try {
@@ -172,13 +176,14 @@ export function mountLinkCards(target: HTMLElement, text: string): void {
     card.className = "session-link-card";
     card.href = "#";
     card.dataset.ext = url.href;
+    card.title = url.href;
     const label = document.createElement("span");
-    label.textContent = url.hostname;
-    const detail = document.createElement("small");
-    detail.textContent = "Website";
-    card.append(label, detail);
-    target.append(card);
+    label.textContent = url.hostname.replace(/^www\./, "");
+    card.innerHTML = icon("globe", "h-3 w-3");
+    card.append(label);
+    links.append(card);
   }
+  if (links.childElementCount) target.append(links);
 }
 // addTurn appends one message row. Codex-style split: user bubbles dock
 // right, agent text docks left, errors read left in red. No names or
@@ -377,8 +382,46 @@ function unpin(): void {
   updateJumpLatest();
 }
 
+// unpinFollow lets a deliberate move away from the newest row stand: the end
+// is no longer followed until the reader comes back to it.
+export function unpinFollow(): void {
+  unpin();
+}
+
 function updateJumpLatest(): void {
   jumpLatestEl.hidden = pinned || chatViewEl.clientHeight === 0 || bottomGap() <= BOTTOM_EPSILON_PX;
+  updateJumpStart();
+}
+
+// Older history that is not painted yet (more pages, or turns fetched and
+// waiting). It is why Jump to start can be offered even at the top of what is
+// loaded.
+let moreAbove = false;
+let jumpStartBusy = false;
+
+export function setMoreAbove(more: boolean): void {
+  moreAbove = more;
+  updateJumpStart();
+}
+
+// setJumpStartBusy shows the start button as working while every older turn
+// loads; it stays on screen until the view has arrived.
+export function setJumpStartBusy(busy: boolean): void {
+  jumpStartBusy = busy;
+  jumpStartEl.classList.toggle("is-busy", busy);
+  jumpStartEl.disabled = busy;
+  jumpStartEl.setAttribute("aria-busy", String(busy));
+  $("#jumpStartText").textContent = busy ? "Loading history…" : "Jump to start";
+  updateJumpStart();
+}
+
+// Offered once the reader has scrolled up from the newest message and there
+// is more than a screen above them, painted or not. At the bottom it stays
+// away; while it is working it stays on screen until the view has arrived.
+function updateJumpStart(): void {
+  const scrolledUp = !pinned && bottomGap() > BOTTOM_EPSILON_PX;
+  const moreToReach = moreAbove || chatViewEl.scrollTop > chatViewEl.clientHeight;
+  jumpStartEl.hidden = chatViewEl.clientHeight === 0 || !(jumpStartBusy || (scrolledUp && moreToReach));
 }
 
 // compactionText is the divider label for a compaction event.
