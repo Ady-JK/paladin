@@ -12,6 +12,7 @@ export const messagesEl = $("#messages");
 export const chatViewEl = $("#chatView");
 // Jumps the transcript back to its newest row while the reader is scrolled away.
 export const jumpLatestEl = $<HTMLButtonElement>("#jumpLatestBtn");
+export const jumpStartEl = $<HTMLButtonElement>("#jumpStartBtn");
 export const parentBarEl = $("#parentBar");
 export const sidePaneEl = $("#sidePane");
 export const inputEl = $<HTMLTextAreaElement>("#promptInput");

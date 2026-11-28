@@ -184,7 +184,14 @@ export type RevertPreview = {
   protection?: SnapshotProtection;
 };
 
-export type ChangedFile = { path: string; status: "created" | "modified" | "deleted" };
+// added/removed are changed-line counts; absent for a file that has none
+// (a binary one) or whose comparison could not be read.
+export type ChangedFile = {
+  path: string;
+  status: "created" | "modified" | "deleted";
+  added?: number;
+  removed?: number;
+};
 export type SessionChanges = {
   available: boolean;
   turns: { turn: number; files: ChangedFile[]; callIds: string[] }[];

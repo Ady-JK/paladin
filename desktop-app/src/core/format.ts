@@ -136,6 +136,84 @@ export function renderMarkdown(text: string): string {
   });
 }
 
+// Only the unfinished block is mutable during streaming. These are the same
+// tokens protectMath recognizes, plus an unfinished display formula: a later
+// closing $$ may change every line back to its opener, even across blanks.
+const STREAM_TOKENS = new RegExp(MATH_TOKEN.source + "|\\$\\$[\\s\\S]*$", "g");
+
+export function stableMarkdownEnd(text: string, accept: (end: number) => boolean = () => true): number {
+  const tokens = [...text.matchAll(STREAM_TOKENS)];
+  const candidates = new Set<number>();
+  for (const token of tokens) {
+    if (
+      token[0].startsWith("```") &&
+      (token[0].includes("\n") || text.indexOf("\n", token.index + token[0].length) >= 0)
+    ) {
+      candidates.add(token.index);
+      if (token[0].length >= 6 && token[0].endsWith("```")) candidates.add(token.index + token[0].length);
+    }
+  }
+  const lines = text.split("\n");
+  const offsets = [0];
+  for (let i = 0; i < lines.length; i++) offsets.push(Math.min(text.length, offsets[i] + lines[i].length + 1));
+  const complete = (at: number): boolean => at < lines.length - 1;
+  const blank = (at: number): boolean => /^\s*$/.test(lines[at]);
+  const list = (at: number): boolean => /^\s*(?:[-*+]|\d+[.)])\s+/.test(lines[at]);
+  const quote = (at: number): boolean => /^\s*>/.test(lines[at]);
+  const heading = (at: number): boolean => /^(#{1,6})\s+/.test(lines[at]);
+  const rule = (at: number): boolean => complete(at) && /^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(lines[at]);
+  const table = (at: number): boolean =>
+    at + 1 < lines.length && complete(at + 1) && isTableRow(lines[at]) && isTableDelim(lines[at + 1]);
+  const block = (at: number): boolean => blank(at) || heading(at) || rule(at) || quote(at) || list(at) || table(at);
+  let i = 0;
+  while (i < lines.length) {
+    candidates.add(offsets[i]);
+    if (blank(i) || heading(i) || rule(i)) {
+      if (complete(i)) candidates.add(offsets[i + 1]);
+      i++;
+    } else if (quote(i)) {
+      while (i < lines.length && quote(i)) i++;
+      candidates.add(offsets[i]);
+    } else if (table(i)) {
+      i += 2;
+      while (i < lines.length && isTableRow(lines[i])) i++;
+      candidates.add(offsets[i]);
+    } else if (list(i)) {
+      while (i < lines.length) {
+        if (blank(i)) {
+          let next = i + 1;
+          while (next < lines.length && blank(next)) next++;
+          if (next < lines.length && list(next)) {
+            i++;
+            continue;
+          }
+          break;
+        }
+        if (!list(i)) break;
+        i++;
+      }
+      candidates.add(offsets[i]);
+    } else {
+      i++;
+      while (i < lines.length && !block(i)) i++;
+    }
+  }
+  for (const end of [...candidates].sort((a, b) => b - a)) {
+    if (!end) continue;
+    const inside = tokens.some(
+      (token) =>
+        token.index < end &&
+        (end < token.index + token[0].length ||
+          (end === token.index + token[0].length &&
+            (token[0].startsWith("```")
+              ? token[0].length < 6 || !token[0].endsWith("```")
+              : token[0].startsWith("$$") && token[1] === undefined))),
+    );
+    if (!inside && accept(end)) return end;
+  }
+  return 0;
+}
+
 // dedent strips the indentation every line shares (a fence nested in a
 // list item keeps its list indent) and the blank lines around the code,
 // so a one-line block is one tight line.
