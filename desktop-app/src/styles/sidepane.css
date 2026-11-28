@@ -346,8 +346,10 @@ body.is-splitting {
 }
 
 /* Shown while the reader is scrolled away from the newest row; it sits in the
-   same float layer as the live changes pill, on the right so they never meet. */
-.jump-latest {
+   same float layer as the live changes pill, on the right so they never meet.
+   Jump to start is its counterpart at the top of the conversation. */
+.jump-latest,
+.jump-start {
   position: absolute;
   z-index: 15;
   bottom: calc(100% + 8px);
@@ -365,16 +367,42 @@ body.is-splitting {
   box-shadow: 0 5px 18px rgb(0 0 0 / 0.12);
   cursor: pointer;
 }
-.jump-latest[hidden] {
+/* Jump to start rides at the top left of the conversation, over its first
+   visible row, not in the composer's float layer. */
+.jump-start {
+  top: 12px;
+  right: auto;
+  bottom: auto;
+  left: 12px;
+}
+.jump-latest[hidden],
+.jump-start[hidden] {
   display: none;
 }
-.dark .jump-latest {
+.dark .jump-latest,
+.dark .jump-start {
   border-color: var(--color-slate-700);
   background: var(--color-slate-800);
   color: var(--color-slate-200);
 }
-.jump-latest:hover {
+.jump-latest:hover,
+.jump-start:hover {
   filter: brightness(1.1);
+}
+/* While every older turn loads, the arrow becomes a spinner. */
+.jump-start-spin {
+  display: none;
+  width: 11px;
+  height: 11px;
+}
+.jump-start.is-busy {
+  cursor: progress;
+}
+.jump-start.is-busy .jump-start-icon {
+  display: none;
+}
+.jump-start.is-busy .jump-start-spin {
+  display: inline-block;
 }
 
 .turn-changes {
@@ -1439,8 +1467,22 @@ body.is-splitting {
   flex: 1;
 }
 .change-file small {
+  display: inline-flex;
   flex-shrink: 0;
+  align-items: center;
+  gap: 7px;
   text-transform: capitalize;
+  font-variant-numeric: tabular-nums;
+}
+.change-file small em {
+  font-style: normal;
+}
+.change-total {
+  margin-left: 8px;
+  color: var(--color-slate-500);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 .change-file.is-active {
   border-color: var(--color-accent-500);

@@ -552,28 +552,6 @@ body {
   animation: list-in 220ms cubic-bezier(0.32, 0.72, 0.28, 1) both;
 }
 
-/* One section per engine inside a project. The label already names the
-   engine, so the per-row chip is dropped there (Recents still shows it). */
-.project-engine-label {
-  padding: 8px 6px 2px;
-  font-size: 0.6875rem;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--color-slate-400);
-}
-
-.dark .project-engine-label {
-  color: var(--color-slate-500);
-}
-
-.project-engine:first-child > .project-engine-label {
-  padding-top: 4px;
-}
-
-#sessionList .project-engine .session-harness {
-  display: none;
-}
-
 @keyframes list-in {
   from {
     opacity: 0;

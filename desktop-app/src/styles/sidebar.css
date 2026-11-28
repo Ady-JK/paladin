@@ -64,14 +64,35 @@
   background: var(--color-slate-800);
 }
 
-#sessionList .session-harness[data-engine="codex"] {
+/* Three engines, three colours: Paladin purple, Codex gray, Claude orange. */
+#sessionList .session-harness[data-engine="paladin"] {
   color: var(--color-accent-700);
-  background: color-mix(in srgb, var(--color-accent-600) 12%, transparent);
+  background: color-mix(in srgb, var(--color-accent-600) 13%, transparent);
+}
+
+.dark #sessionList .session-harness[data-engine="paladin"] {
+  color: var(--color-accent-400);
+  background: color-mix(in srgb, var(--color-accent-500) 20%, transparent);
+}
+
+#sessionList .session-harness[data-engine="codex"] {
+  color: var(--color-slate-600);
+  background: var(--color-slate-200);
 }
 
 .dark #sessionList .session-harness[data-engine="codex"] {
-  color: var(--color-accent-400);
-  background: color-mix(in srgb, var(--color-accent-500) 18%, transparent);
+  color: var(--color-slate-300);
+  background: color-mix(in srgb, var(--color-slate-500) 28%, transparent);
+}
+
+#sessionList .session-harness[data-engine="claude"] {
+  color: var(--color-claude-700);
+  background: color-mix(in srgb, var(--color-claude-500) 15%, transparent);
+}
+
+.dark #sessionList .session-harness[data-engine="claude"] {
+  color: var(--color-claude-400);
+  background: color-mix(in srgb, var(--color-claude-500) 20%, transparent);
 }
 
 /* Codex compacts its own context and has no provider catalog to refresh. */
@@ -102,14 +123,6 @@ body.harness-claude #modelRefresh,
 body.harness-claude #modelProviderFilter {
   display: none;
 }
-#sessionList .session-harness[data-engine="claude"] {
-  color: var(--color-accent-700);
-  background: color-mix(in srgb, var(--color-accent-600) 12%, transparent);
-}
-.dark #sessionList .session-harness[data-engine="claude"] {
-  color: var(--color-accent-400);
-}
-
 #sessionList .session-row {
   border-color: transparent;
   border-radius: 8px;

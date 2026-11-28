@@ -41,6 +41,11 @@
   --color-accent-600: #7b6ec4;
   --color-accent-700: #6658b0;
 
+  /* Claude's own orange, used only to mark Claude sessions. */
+  --color-claude-400: #eb9b80;
+  --color-claude-500: #d97757;
+  --color-claude-700: #a8492a;
+
   --color-agent-purple: #a855f7;
   --color-agent-amber: #f59e0b;
   --color-agent-emerald: #10b981;
