@@ -67,27 +67,21 @@ func HistoryViewStats(msgs []transcript.Message, statsAt map[int]*transcript.Tur
 // historyRowCount counts the visible rows a stored message contributes.
 // An assistant message may produce both thinking and answer rows.
 func historyRowCount(msg transcript.Message) int {
-	if msg.Replay {
-		return 0
-	}
-	if msg.IsCompaction() || msg.Role == transcript.RoleTool {
-		return 1
-	}
-	count := 0
-	if msg.Role == transcript.RoleAssistant && strings.TrimSpace(msg.Reasoning) != "" {
-		count++
-	}
-	if msg.Visible() {
-		count++
-	}
-	return count
+	return msg.HistoryRows()
 }
 
 // historyViewRange constructs only rows in [start,end); a negative end
 // means all remaining rows. Tool calls are indexed from the entire history
 // so a result at a page boundary keeps its arguments.
 func historyViewRange(msgs []transcript.Message, statsAt map[int]*transcript.TurnStats, start, end int) []HistoryMessage {
+	return historyViewRangeCalls(msgs, statsAt, start, end, nil)
+}
+
+func historyViewRangeCalls(msgs []transcript.Message, statsAt map[int]*transcript.TurnStats, start, end int, extra []transcript.ToolCall) []HistoryMessage {
 	calls := map[string]transcript.ToolCall{}
+	for _, call := range extra {
+		calls[call.ID] = call
+	}
 	indexHistoryToolCalls(msgs, start, end, calls)
 	// Outcomes belong to persisted turn spans, not just their last row.
 	// Carry them onto each row so a page cut at a mid-turn steer still knows
@@ -284,6 +278,19 @@ type HistoryPage struct {
 	Total    int              `json:"total"`
 }
 
+// HistoryWindowView projects an indexed slice using the same row renderer as
+// full history. Only global row/message positions differ from the local slice.
+func HistoryWindowView(msgs []transcript.Message, stats map[int]*transcript.TurnStats, window transcript.HistoryWindow) HistoryPage {
+	rows := historyViewRangeCalls(msgs, stats, window.Start-window.RowOffset, window.End-window.RowOffset, window.Calls)
+	for i := range rows {
+		if rows[i].Index != nil {
+			index := *rows[i].Index + window.MessageOffset
+			rows[i].Index = &index
+		}
+	}
+	return HistoryPage{Messages: rows, Start: window.Start, HasMore: window.Start > 0, Total: window.Total}
+}
+
 // HistoryPageStats renders only the requested window while preserving the
 // full history's row numbering, tool-call links, and turn statistics.
 //
@@ -341,28 +348,4 @@ type ImageRef struct {
 type ImagesView struct {
 	LatestUser int        `json:"latestUser"`
 	Images     []ImageRef `json:"images"`
-}
-
-// ImagesViewOf collects image references from a visible transcript.
-// LatestUser is the index of the last user row (-1 when there is none),
-// so a finished turn can mount just that row's attachments.
-func ImagesViewOf(msgs []transcript.Message) ImagesView {
-	out := ImagesView{LatestUser: -1, Images: []ImageRef{}}
-	for i, m := range msgs {
-		if m.Replay || !m.Visible() {
-			continue
-		}
-		if m.Role == transcript.RoleUser {
-			out.LatestUser = i
-		}
-		if m.Image != nil {
-			out.Images = append(out.Images, ImageRef{Index: i, Role: string(m.Role), Path: m.Image.Path})
-		}
-		for _, a := range m.Attachments {
-			if a.Image != nil {
-				out.Images = append(out.Images, ImageRef{Index: i, Role: string(m.Role), Path: a.Image.Path, Name: a.Name})
-			}
-		}
-	}
-	return out
 }

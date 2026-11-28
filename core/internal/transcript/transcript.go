@@ -428,6 +428,7 @@ func (s *Session) appendLines(data []byte) error {
 	if err := syncFile(f); err != nil {
 		return rollback(err, "sync transcript")
 	}
+	indexAppended(s.Dir, f, st, data)
 	return nil
 }
 
@@ -451,7 +452,7 @@ func (s *Session) ReplaceTurns(turns []Turn) error {
 		return err
 	}
 	defer func() { _ = dropSummary(s.Dir) }()
-	return atomicWrite(s.Dir, "messages.jsonl", buf)
+	return s.replaceIndexed(buf)
 }
 
 // RewriteMessages lets fn change stored messages in place and returns how many
@@ -526,7 +527,7 @@ func (s *Session) RewriteMessages(fn func(*Message) bool) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = dropSummary(s.Dir) }()
-	if err := atomicWrite(s.Dir, "messages.jsonl", out); err != nil {
+	if err := s.replaceIndexed(out); err != nil {
 		return 0, err
 	}
 	return changed, nil
@@ -570,7 +571,7 @@ func (s *Session) Truncate(n int) error {
 		buf = append(append(buf, line...), '\n')
 		remaining -= keep
 	}
-	return atomicWrite(s.Dir, "messages.jsonl", buf)
+	return s.replaceIndexed(buf)
 }
 
 func (s *Session) History() ([]Message, error) {
