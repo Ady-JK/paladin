@@ -67,19 +67,25 @@ test("a long transcript paints the newest page; scrolling up loads one turn at a
     .poll(() => page.evaluate(() => (window as any).__pageCalls?.some((call: any) => call.before === 180)))
     .toBe(true);
 
-  // One scroll-hit prepends exactly one turn group: the turn just above
-  // the painted top (msg 178..179 — a user row and its answer), nothing
-  // older.
+  // Scrolling to the top loads the turn just above the painted top (msg
+  // 178..179, a user row and its answer) first. With rows this short the view
+  // is still near the top afterwards, so loading carries on ahead of the
+  // reader, one whole turn at a time and in order.
   await hitTop(page);
-  await expect(messages.getByText("msg 179", { exact: true })).toBeVisible();
-  await expect(messages.getByText("msg 178", { exact: true })).toBeVisible();
-  await expect(messages.getByText("msg 177", { exact: true })).toHaveCount(0);
+  await expect(messages.getByText("msg 179", { exact: true })).toBeAttached();
+  await expect(messages.getByText("msg 178", { exact: true })).toBeAttached();
 
-  // Another hit, another whole turn.
-  await hitTop(page);
-  await expect(messages.getByText("msg 177", { exact: true })).toBeVisible();
-  await expect(messages.getByText("msg 176", { exact: true })).toBeVisible();
-  await expect(messages.getByText("msg 175", { exact: true })).toHaveCount(0);
+  // A whole turn at a time: a turn is never left half painted.
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const users = Array.from(document.querySelectorAll("#messages .bubble-user")).map((el) =>
+          Number((el.textContent || "").replace("msg ", "")),
+        );
+        return users.every((n, i) => i === 0 || n > users[i - 1]);
+      }),
+    )
+    .toBe(true);
 
   // The user never has to click: the hint row is a label, not a button.
   await expect(page.locator(".history-earlier-btn")).toHaveCount(0);

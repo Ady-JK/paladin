@@ -289,8 +289,25 @@ async function __paladinBaseInvoke(cmd, args) {
       window.__e2ePreview = { ...(window.__e2ePreview || {}), blockingJobs: [] };
       return ids;
     }
-    case "sessionChanges":
-      return window.__e2eChanges || { available: true, turns: [], files: [] };
+    case "sessionChanges": {
+      const changes = window.__e2eChanges || { available: true, turns: [], files: [] };
+      // Like the host, give every file its line counts. They come from the
+      // same patch sessionDiff serves, unless the fixture already set them.
+      const patch = window.__e2ePatch;
+      if (typeof patch !== "string") return changes;
+      let added = 0;
+      let removed = 0;
+      for (const line of patch.split("\n")) {
+        if (line.startsWith("+") && !line.startsWith("+++")) added++;
+        else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+      }
+      const counted = (f) => (f.added === undefined && f.removed === undefined ? { ...f, added, removed } : f);
+      return {
+        ...changes,
+        files: (changes.files || []).map(counted),
+        turns: (changes.turns || []).map((t) => ({ ...t, files: (t.files || []).map(counted) })),
+      };
+    }
     case "ideSearch":
       return window.__e2eIDESearch || { hits: [], truncated: false };
     case "ideDiagnose":

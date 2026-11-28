@@ -183,8 +183,10 @@ test("clicking outside the sidebar leaves it open", async ({ page }) => {
   await expect(page.locator("#sidebar")).toBeVisible();
   await page.locator("#messages").click({ position: { x: 5, y: 5 } });
   await expect(page.locator("#sidebar")).toBeVisible();
-  // Escape is still the way out.
+  // Escape does not close it either: only its own button does.
   await page.keyboard.press("Escape");
+  await expect(page.locator("#sidebar")).toBeVisible();
+  await page.click("#agentTab");
   await expect(page.locator("#sidebar")).toBeHidden();
 });
 
@@ -198,7 +200,7 @@ test("the main card has equal top and bottom insets", async ({ page }) => {
   expect(viewport!.height - card!.y - card!.height).toBe(8);
 });
 
-test("the drawer stays open through an outside click and closes on Escape or the rail", async ({ page }) => {
+test("the drawer stays open through an outside click and Escape, and closes only on the rail", async ({ page }) => {
   await setup(page);
   await showSidebar(page);
   const side = page.locator("#sidebar");
@@ -213,12 +215,12 @@ test("the drawer stays open through an outside click and closes on Escape or the
   await expect(side).toBeVisible();
 
   await page.keyboard.press("Escape");
-  await expect(side).toBeHidden();
+  await expect(side).toBeVisible();
 
   await page.click("#agentTab");
-  await expect(side).toBeVisible();
-  await page.click("#agentTab");
   await expect(side).toBeHidden();
+  await page.click("#agentTab");
+  await expect(side).toBeVisible();
 });
 
 test("picking a session keeps the sessions column open", async ({ page }) => {
@@ -250,19 +252,49 @@ test("the Sessions button reports the drawer state", async ({ page }) => {
   await expect(page.locator("#agentTab")).not.toHaveAttribute("aria-selected", "true");
 });
 
-test("switching to IDE closes the sessions drawer and keeps Sessions available", async ({ page }) => {
+test("switching between IDE and Agent mode leaves the sessions drawer as the user had it", async ({ page }) => {
   await setup(page);
   await expect(page.locator("#sidebar")).toBeVisible();
   await page.locator("#ideModeBtn").click();
   await expect(page.locator("#ideWorkspace")).toBeVisible();
+  // Open before, open after: changing mode does not close it.
+  await expect(page.locator("#sidebar")).toBeVisible();
+  await expect(page.locator("#agentTab")).toHaveAttribute("aria-expanded", "true");
+  await page.locator("#ideModeBtn").click();
+  await expect(page.locator("#ideWorkspace")).toBeHidden();
+  await expect(page.locator("#sidebar")).toBeVisible();
+  // Closed by the user, it stays closed across the switch, and opens again on request.
+  await page.locator("#agentTab").click();
+  await expect(page.locator("#sidebar")).toBeHidden();
+  await page.locator("#ideModeBtn").click();
+  await expect(page.locator("#sidebar")).toBeHidden();
+  await page.locator("#ideModeBtn").click();
   await expect(page.locator("#sidebar")).toBeHidden();
   await expect(page.locator("#agentTab")).toHaveAttribute("aria-label", "Sessions");
   await page.locator("#agentTab").click();
   await expect(page.locator("#sidebar")).toBeVisible();
-  await page.locator("#agentTab").click();
-  await expect(page.locator("#sidebar")).toBeHidden();
+});
+
+test("the file explorer survives a change of mode in both directions", async ({ page }) => {
+  await setup(page);
   await page.locator("#ideModeBtn").click();
-  await expect(page.locator("#agentTab")).toHaveAttribute("aria-label", "Sessions");
-  await page.locator("#agentTab").click();
+  await expect(page.locator(".ide-explorer")).toBeVisible();
+  await page.locator("#ideModeBtn").click();
+  await expect(page.locator("#ideWorkspace")).toBeHidden();
+  // Left open in IDE, it is still open (now beside the chat) in Agent mode.
+  await expect(page.locator(".ide-explorer")).toBeVisible();
+  await page.locator("#ideExplorerToggle").click();
+  await expect(page.locator(".ide-explorer")).toBeHidden();
+  await page.locator("#ideModeBtn").click();
+  await expect(page.locator(".ide-explorer")).toBeHidden();
+  await page.locator("#ideModeBtn").click();
+  await expect(page.locator(".ide-explorer")).toBeHidden();
+  // And both panels can be open together in Agent mode, until closed.
+  await page.locator("#ideExplorerToggle").click();
+  await expect(page.locator(".ide-explorer")).toBeVisible();
+  await expect(page.locator("#sidebar")).toBeVisible();
+  await page.locator("#promptInput").click();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".ide-explorer")).toBeVisible();
   await expect(page.locator("#sidebar")).toBeVisible();
 });

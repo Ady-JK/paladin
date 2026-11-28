@@ -137,13 +137,14 @@ test("Explorer pushes the editor instead of covering it", async ({ page }) => {
   expect(after.width).toBeGreaterThan(before.width);
   await page.locator("#ideExplorerToggle").click();
   await expect(explorer).toBeVisible();
+  // Only its own button closes it: not a click in the editor, not Escape.
   await page.locator("#ideEmpty").click();
-  await expect(explorer).toBeHidden();
-  await page.locator("#ideExplorerToggle").click();
+  await expect(explorer).toBeVisible();
   await page.locator("#ideChooseFolder").focus();
   await page.keyboard.press("Escape");
+  await expect(explorer).toBeVisible();
+  await page.locator("#ideExplorerToggle").click();
   await expect(explorer).toBeHidden();
-  await expect(page.locator("#ideExplorerToggle")).toBeFocused();
 });
 
 test("Explorer collapses to no width and stays safe to toggle quickly", async ({ page }) => {
@@ -218,7 +219,6 @@ test("IDE changes use the workspace for the file list and diff, then return to t
   });
   await page.locator("#ideModeBtn").click();
   await page.locator('#ideSessionList [data-ide-session="sess-notify-1"]').click();
-  await page.locator("#ideExplorerToggle").click();
   await page.getByRole("button", { name: "README.md", exact: true }).click();
   await page.getByRole("button", { name: "Show changes" }).click();
   const panel = page.locator("#ideChangesPanel");
@@ -475,7 +475,6 @@ test("IDE retains edits on save conflict and when switching views", async ({ pag
 test("an externally changed background file is marked and shows a notice when opened", async ({ page }) => {
   await page.locator("#ideModeBtn").click();
   await page.getByRole("button", { name: "README.md", exact: true }).click();
-  await page.locator("#ideExplorerToggle").click();
   await page.getByRole("button", { name: ".env", exact: true }).click();
   await page.evaluate(() => {
     const path = "/home/tester/project/README.md";
@@ -497,7 +496,6 @@ test("file tabs preserve separate unsaved edits and undo history", async ({ page
   await page.getByRole("button", { name: "README.md", exact: true }).click();
   const editor = page.locator("#ideEditor .cm-content");
   await editor.fill("first draft");
-  await page.locator("#ideExplorerToggle").click();
   await page.getByRole("button", { name: ".env", exact: true }).click();
   await editor.fill("second draft");
   await page.locator("#ideTabs .ide-tab-select").filter({ hasText: "README.md" }).click();
@@ -544,7 +542,6 @@ test("reopening the current workspace keeps the active conversation and draft", 
   await page.locator('#ideSessionList [data-ide-session="sess-notify-1"]').click();
   await expect(page.locator("#messages")).toContainText("run the slow job");
   await page.locator("#promptInput").fill("unfinished message");
-  await page.locator("#ideExplorerToggle").click();
   await page.getByRole("button", { name: "Switch workspace" }).click();
   await page.locator("#sessionStartBtn").click();
   await expect(page.locator("#ideWorkspace")).toBeVisible();
@@ -565,7 +562,6 @@ test("choosing a folder updates the explorer and preserves the old draft", async
   await page.locator("#ideModeBtn").click();
   await page.getByRole("button", { name: "README.md", exact: true }).click();
   await page.locator("#ideEditor .cm-content").fill("old workspace draft");
-  await page.locator("#ideExplorerToggle").click();
   await page.locator("#ideChooseFolder").click();
   await page.locator('#newSessionList button[data-fb-select$="/project"]').first().click();
   await page.locator("#sessionStartBtn").click();
@@ -632,6 +628,10 @@ test("IDE starts with workspace sessions and opens a selected chat", async ({ pa
 test("terminal opens below editor in IDE and survives hide and mode changes", async ({ page }) => {
   await page.locator("#ideModeBtn").click();
   await expect(page.locator("#ideWorkspace")).toBeVisible();
+  // The explorer stays open until closed, and with the chat and the pane also
+  // open this window has no room for it beside the terminal.
+  await page.locator("#ideExplorerToggle").click();
+  await expect(page.locator(".ide-explorer")).toBeHidden();
   await addToPane(page, "terminal");
   await expect(page.locator("#ideTerminalDock .pane-terminal .xterm")).toBeVisible();
   await expect(page.locator("#ideSessionList")).toBeVisible();
@@ -828,14 +828,26 @@ test("personal browser moves into and out of the IDE editor with its native view
   await page.locator("#ideModeBtn").click();
   await expect(page.locator("#ideBrowserArea .pane-web")).toBeVisible();
   await expect.poll(() => page.evaluate(() => (window as any).__e2eViewShown)).toBe("web:t1");
-  const bounds = await page.evaluate(() => (window as any).__e2eViewBounds);
-  const surface = await page.locator("#ideBrowserArea .web-surface").boundingBox();
-  expect(Math.abs(bounds.x - surface!.x)).toBeLessThan(2);
-  expect(Math.abs(bounds.width - surface!.width)).toBeLessThan(2);
+  // The explorer opens with the IDE and the layout settles around it, so the
+  // native view is compared with its surface once they converge.
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const bounds = (window as any).__e2eViewBounds;
+        const surface = document.querySelector("#ideBrowserArea .web-surface")!.getBoundingClientRect();
+        return Math.max(Math.abs(bounds.x - surface.x), Math.abs(bounds.width - surface.width));
+      }),
+    )
+    .toBeLessThan(2);
+  // The explorer is open beside the page, a column that pushes it rather than
+  // covering it, so the native page stays on screen whether it is open or
+  // closed.
+  await expect(page.locator(".ide-explorer")).toBeVisible();
+  await page.locator("#ideExplorerToggle").click();
+  await expect(page.locator(".ide-explorer")).toBeHidden();
+  await expect.poll(() => page.evaluate(() => (window as any).__e2eViewShown)).toBe("web:t1");
   await page.locator("#ideExplorerToggle").click();
   await expect(page.locator(".ide-explorer")).toBeVisible();
-  await expect.poll(() => page.evaluate(() => (window as any).__e2eViewShown)).toBe("agent");
-  await page.locator("#ideExplorerToggle").click();
   await expect.poll(() => page.evaluate(() => (window as any).__e2eViewShown)).toBe("web:t1");
   await page.locator("#ideModeBtn").click();
   await expect(page.locator("#sidePane .pane-web")).toBeVisible();
@@ -953,23 +965,31 @@ test("sessions lead the rail and both drawers fit narrow windows", async ({ page
   expect(bounds.x + bounds.width).toBeLessThanOrEqual(375);
 });
 
-test("Sessions and Files open the same floating drawers in IDE mode", async ({ page }) => {
+test("Sessions and Files open independently in IDE mode and stay until their own button closes them", async ({
+  page,
+}) => {
   await page.locator("#ideModeBtn").click();
   await expect(page.locator("#agentMain")).toBeVisible();
-  await page.locator("#agentTab").click();
-  await expect(page.locator("#sidebar")).toBeVisible();
-  await expect(page.locator("#agentMain")).toBeVisible();
-  await expect(page.locator(".ide-explorer")).toBeHidden();
-  await page.locator("#ideExplorerToggle").click();
   await expect(page.locator(".ide-explorer")).toBeVisible();
   await expect(page.locator("#sidebar")).toBeHidden();
+  // Opening Sessions leaves Files alone: they sit side by side.
   await page.locator("#agentTab").click();
   await expect(page.locator("#sidebar")).toBeVisible();
+  await expect(page.locator(".ide-explorer")).toBeVisible();
+  await expect(page.locator("#agentMain")).toBeVisible();
+  // Each button closes only its own panel.
+  await page.locator("#ideExplorerToggle").click();
   await expect(page.locator(".ide-explorer")).toBeHidden();
+  await expect(page.locator("#sidebar")).toBeVisible();
+  await page.locator("#ideExplorerToggle").click();
+  await expect(page.locator(".ide-explorer")).toBeVisible();
+  await page.locator("#agentTab").click();
+  await expect(page.locator("#sidebar")).toBeHidden();
+  await expect(page.locator(".ide-explorer")).toBeVisible();
   await expect(page.locator("#ideModeBtn")).toHaveAttribute("aria-pressed", "true");
 });
 
-test("opening Sessions wins over a pending IDE layout restore", async ({ page }) => {
+test("opening Sessions during a pending IDE layout restore keeps both panels", async ({ page }) => {
   await page.evaluate(() => {
     const w = window as any;
     const original = w.__paladinBaseInvoke;
@@ -990,7 +1010,7 @@ test("opening Sessions wins over a pending IDE layout restore", async ({ page })
     await new Promise(requestAnimationFrame);
     await new Promise(requestAnimationFrame);
   });
-  await expect(page.locator(".ide-explorer")).toBeHidden();
+  await expect(page.locator(".ide-explorer")).toBeVisible();
   await expect(page.locator("#sidebar")).toBeVisible();
 });
 
@@ -1012,5 +1032,5 @@ test("Sessions stays open when the IDE loads slowly", async ({ page }) => {
   release();
   await expect(page.locator("#ideWorkspace")).toBeVisible();
   await expect(page.locator("#sidebar")).toBeVisible();
-  await expect(page.locator(".ide-explorer")).toBeHidden();
+  await expect(page.locator(".ide-explorer")).toBeVisible();
 });

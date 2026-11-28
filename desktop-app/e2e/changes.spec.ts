@@ -69,41 +69,26 @@ test("diff preserves multiple hunks, newline notes, and escapes file content", a
   expect(result.images).toBe(0);
 });
 
-test("overlapping change refreshes share the same in-flight diff request", async ({ page }) => {
+test("a turn's +x -y comes with the change list, with no diff requested per file", async ({ page }) => {
   await page.addInitScript({ path: "e2e/paladin-stub.js" });
   await page.addInitScript(() => {
     const w = window as any;
+    const file = (path: string) => ({ path, status: "modified", added: 3, removed: 1 });
     w.__e2eChanges = {
       available: true,
-      turns: [{ turn: 0, files: [{ path: "index.html", status: "modified" }] }],
-      files: [{ path: "index.html", status: "modified" }],
-    };
-    const invoke = w.paladin.invoke;
-    w.__heldDiffCalls = 0;
-    w.paladin.invoke = (cmd: string, args: unknown) => {
-      if (cmd !== "sessionDiff") return invoke(cmd, args);
-      w.__heldDiffCalls++;
-      return new Promise((resolve) => {
-        (w.__releaseDiffs ??= []).push(() =>
-          resolve({ path: "index.html", patch: "@@ -1 +1 @@\n-old\n+new", truncated: false }),
-        );
-      });
+      turns: [{ turn: 0, files: [file("a.txt"), file("b.txt"), file("c.txt")] }],
+      files: [file("a.txt"), file("b.txt"), file("c.txt")],
     };
   });
   await page.goto("/");
   await showSidebar(page);
   await page.locator('#sessionList [data-session="sess-notify-1"]').first().click();
-  await page.waitForFunction(() => (window as any).__heldDiffCalls > 0);
-  await page.evaluate(async () => {
-    const modulePath = "/src/features/sidePane.ts";
-    const pane = await import(modulePath);
-    void pane.refreshChanges("sess-notify-1");
-    void pane.refreshChanges("sess-notify-1");
-  });
-  await page.waitForTimeout(300);
-  expect(await page.evaluate(() => (window as any).__heldDiffCalls)).toBe(1);
-  await page.evaluate(() => (window as any).__releaseDiffs.forEach((release: () => void) => release()));
-  await expect(page.locator('#messages .turn-changes[data-change-turn="0"]')).toContainText("+1");
+  const card = page.locator('#messages .turn-changes[data-change-turn="0"]');
+  await expect(card.locator(".turn-change-heading .tool-add")).toHaveText("+9");
+  await expect(card.locator(".turn-change-heading .tool-del")).toHaveText("-3");
+  // Counting used to ask the host for one diff per file, which queued ahead
+  // of the diff the reader opened.
+  expect(await page.evaluate(() => (window as any).__e2eDiffCalls ?? [])).toHaveLength(0);
 });
 
 test("refreshing unchanged file changes preserves keyboard focus", async ({ page }) => {
@@ -765,70 +750,79 @@ test("a compaction after a finished turn leaves its stats and card above the sum
   expect(at("divider")).toBe(at("card") + 1);
 });
 
-// One file the snapshot cannot diff must not hide the counts of the rest.
-// A git add that refuses a path that already vanished (or a patch cut off
-// at the size cap) used to drop every +x -y from the card, leaving status
-// words only — which is what a turn full of edits looked like.
-for (const failMode of ["error", "truncated"] as const) {
-  test(`the card keeps +x -y when one diff ${failMode === "error" ? "fails" : "is truncated"}`, async ({ page }) => {
-    await page.addInitScript({ path: "e2e/paladin-stub.js" });
-    await page.addInitScript(
-      (o) => {
-        const w = window as any;
-        const base = w.__paladinBaseInvoke;
-        w.__paladinBaseInvoke = async (cmd: string, args: any) => {
-          if (cmd === "sessionChanges")
-            return {
-              available: true,
-              files: o.turn.files,
-              turns: [o.turn],
-            };
-          if (cmd === "sessionDiff") {
-            const patches: Record<string, string> = o.patches;
-            const patch = patches[args.path as string];
-            if (patch === undefined) {
-              if (o.failMode === "error") {
-                throw new Error("snapshot: git add: exit status 128: fatal: pathspec did not match any files");
-              }
-              return { path: args.path, patch: "+a\n+b\n", truncated: true };
-            }
-            return { path: args.path, patch, truncated: false };
-          }
-          return base(cmd, args);
-        };
-      },
-      {
-        failMode,
-        patches: {
-          "core/internal/transcript/store.go": "@@ -1,3 +1,4 @@\n-old line\n+new line\n+another line\n shared\n",
-          "desktop-app/e2e/sessionList.spec.ts": "@@ -0,0 +1,2 @@\n+one\n+two\n",
-        },
-        turn: {
-          turn: 0,
-          callIds: ["c1"],
-          files: [
-            { path: "core/internal/transcript/store.go", status: "modified" },
-            { path: "desktop-app/e2e/sessionList.spec.ts", status: "created" },
-            { path: "graphify-out/.gfy-2nevgs1r.tmp", status: "created" },
-          ],
-        },
-      },
-    );
-    await page.goto("/");
-    await expect(page.locator("#promptInput")).toBeVisible();
-    await page.fill("#promptInput", "change stuff");
-    await page.click("#sendBtn");
-    const card = page.locator('.turn-changes[data-change-turn="0"]').first();
-    await expect(card).toContainText("Edited 3 files");
-    // The turn total and both readable files keep their counts.
-    await expect(card.locator(".turn-change-heading .tool-add")).toHaveText("+4");
-    await expect(card.locator(".turn-change-heading .tool-del")).toHaveText("-1");
-    const rows = card.locator(".turn-change-file");
-    await expect(rows.nth(0).locator(".tool-add")).toHaveText("+2");
-    await expect(rows.nth(0).locator(".tool-del")).toHaveText("-1");
-    await expect(rows.nth(1).locator(".tool-add")).toHaveText("+2");
-    // The undiffable file says what happened instead of a wrong count.
-    await expect(rows.nth(2)).toContainText("created");
-    await expect(rows.nth(2).locator(".tool-add")).toHaveCount(0);
+// A file with no line counts (a binary one) must not hide the counts of the rest.
+test("the card keeps +x -y when one file has no line counts", async ({ page }) => {
+  await page.addInitScript({ path: "e2e/paladin-stub.js" });
+  await page.addInitScript(() => {
+    const w = window as any;
+    const base = w.__paladinBaseInvoke;
+    const turn = {
+      turn: 0,
+      callIds: ["c1"],
+      files: [
+        { path: "core/internal/transcript/store.go", status: "modified", added: 2, removed: 1 },
+        { path: "desktop-app/e2e/sessionList.spec.ts", status: "created", added: 2, removed: 0 },
+        { path: "graphify-out/logo.png", status: "created" },
+      ],
+    };
+    w.__paladinBaseInvoke = async (cmd: string, args: any) =>
+      cmd === "sessionChanges" ? { available: true, files: turn.files, turns: [turn] } : base(cmd, args);
   });
-}
+  await page.goto("/");
+  await expect(page.locator("#promptInput")).toBeVisible();
+  await page.fill("#promptInput", "change stuff");
+  await page.click("#sendBtn");
+  const card = page.locator('.turn-changes[data-change-turn="0"]').first();
+  await expect(card).toContainText("Edited 3 files");
+  // The turn total and both counted files keep their counts.
+  await expect(card.locator(".turn-change-heading .tool-add")).toHaveText("+4");
+  await expect(card.locator(".turn-change-heading .tool-del")).toHaveText("-1");
+  const rows = card.locator(".turn-change-file");
+  await expect(rows.nth(0).locator(".tool-add")).toHaveText("+2");
+  await expect(rows.nth(0).locator(".tool-del")).toHaveText("-1");
+  await expect(rows.nth(1).locator(".tool-add")).toHaveText("+2");
+  // The file without counts says what happened instead of a wrong count.
+  await expect(rows.nth(2)).toContainText("created");
+  await expect(rows.nth(2).locator(".tool-add")).toHaveCount(0);
+});
+
+test("the Changes panel lists +x -y for every file, and a total", async ({ page }) => {
+  await page.addInitScript({ path: "e2e/paladin-stub.js" });
+  await page.goto("/");
+  await page.evaluate(async () => {
+    const modulePath = "/src/features/sidePane/changesTab.ts";
+    const { newChangesTab, paintChangesTab } = await import(modulePath);
+    const data = {
+      available: true,
+      turns: [],
+      files: [
+        { path: "core/a.go", status: "modified", added: 12, removed: 3 },
+        { path: "core/b.go", status: "created", added: 40, removed: 0 },
+        { path: "core/c.go", status: "deleted", added: 0, removed: 25 },
+        { path: "logo.png", status: "modified" },
+      ],
+    };
+    const tab = newChangesTab("session", "changes", () => data);
+    tab.body.id = "testChanges";
+    tab.body.style.cssText = "position:fixed;inset:0 auto auto 0;width:700px;height:400px;z-index:200";
+    document.body.append(tab.body);
+    paintChangesTab(tab, data);
+  });
+  const row = (path: string) => page.locator(`#testChanges [data-change-file="${path}"]`);
+  await expect(row("core/a.go").locator(".tool-add")).toHaveText("+12");
+  await expect(row("core/a.go").locator(".tool-del")).toHaveText("-3");
+  // A plain edit shows only its counts; new and deleted files say so as well.
+  await expect(row("core/a.go")).not.toContainText("modified");
+  await expect(row("core/b.go")).toContainText("created");
+  await expect(row("core/b.go").locator(".tool-add")).toHaveText("+40");
+  await expect(row("core/c.go")).toContainText("deleted");
+  await expect(row("core/c.go").locator(".tool-del")).toHaveText("-25");
+  // No counts (a binary file): the status word stays.
+  await expect(row("logo.png")).toContainText("modified");
+  await expect(row("logo.png").locator(".tool-add")).toHaveCount(0);
+  // The header totals the counted files.
+  const total = page.locator("#testChanges .change-total");
+  await expect(total).toContainText("4 files");
+  await expect(total.locator(".tool-add")).toHaveText("+52");
+  await expect(total.locator(".tool-del")).toHaveText("-28");
+});

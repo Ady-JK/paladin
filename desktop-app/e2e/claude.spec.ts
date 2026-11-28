@@ -63,7 +63,7 @@ test("Claude keeps native-only tool controls hidden and effort available", async
   await page.press("#promptInput", "Enter");
   await expect(page.locator("#thinkingMenu")).toBeVisible();
 });
-test("discovered Claude conversations have a Claude Code badge", async ({ page }) => {
+test("discovered Claude conversations have a Claude badge", async ({ page }) => {
   await page.evaluate(() => {
     (window as any).__e2eExtraSessions = [
       {
@@ -79,7 +79,5 @@ test("discovered Claude conversations have a Claude Code badge", async ({ page }
     (window as any).__e2eHub.emit({ event: "sessions/changed" });
   });
   await showSidebar(page);
-  await expect(page.locator('.session-row:has([data-session="saved-claude"]) .session-harness')).toHaveText(
-    "Claude Code",
-  );
+  await expect(page.locator('.session-row:has([data-session="saved-claude"]) .session-harness')).toHaveText("Claude");
 });

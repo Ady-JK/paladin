@@ -1,6 +1,7 @@
-// sidebar-engines.spec.ts covers the engine sections inside a project: a
-// folder worked on with Paladin, Codex and Claude Code lists each engine's
-// chats under its own label. Recents stays one flat list with its chips.
+// sidebar-engines.spec.ts covers how the sessions drawer tells engines apart: a
+// project is one flat list (no sections per engine), and every row, in a
+// project and in Recents, wears a chip saying Paladin, Codex or Claude, each in
+// its own colour: purple, gray and orange.
 import { test, expect, type Page } from "@playwright/test";
 import { showSidebar } from "./drawer";
 
@@ -39,40 +40,61 @@ async function setup(page: Page): Promise<void> {
   await expect(page.locator('[data-session="p-codex"]')).toBeVisible();
 }
 
-test("a project lists Paladin, Codex and Claude Code chats in their own sections", async ({ page }) => {
+test("a project is one flat list in recency order, with no engine sections", async ({ page }) => {
   await setup(page);
   const project = page.locator('.project[data-cwd="/work/mixed"]');
-  await expect(project.locator(".project-engine-label")).toHaveText(["Paladin", "Codex", "Claude Code"]);
-  await expect(project.locator('[data-engine-group="paladin"] [data-session]')).toHaveText(["paladin one"]);
-  await expect(project.locator('[data-engine-group="codex"] [data-session]')).toHaveText(["codex one", "codex two"]);
-  await expect(project.locator('[data-engine-group="claude"] [data-session]')).toHaveText(["claude one"]);
-  // Every chat appears exactly once, and the label replaces the per-row chip.
-  await expect(project.locator("[data-session]")).toHaveCount(4);
-  await expect(project.locator(".session-harness").first()).toBeHidden();
+  await expect(project.locator(".project-engine, .project-engine-label")).toHaveCount(0);
+  await expect(project.locator("[data-session]")).toHaveText(["codex one", "claude one", "paladin one", "codex two"]);
+  await expect(page.locator('.project[data-cwd="/work/solo"] .project-engine-label')).toHaveCount(0);
 });
 
-test("a project with one engine shows only that section", async ({ page }) => {
+test("every row names its engine in a visible chip: Paladin, Codex or Claude", async ({ page }) => {
   await setup(page);
-  const project = page.locator('.project[data-cwd="/work/solo"]');
-  await expect(project.locator(".project-engine-label")).toHaveText(["Paladin"]);
+  const project = page.locator('.project[data-cwd="/work/mixed"]');
+  const chip = (id: string) => project.locator(`.session-row:has([data-session="${id}"]) .session-harness`);
+  await expect(chip("p-paladin")).toHaveText("Paladin");
+  await expect(chip("p-codex")).toHaveText("Codex");
+  await expect(chip("p-claude")).toHaveText("Claude");
+  await expect(chip("p-claude")).toBeVisible();
+  // Recents says the same.
+  const recent = (title: string) =>
+    page.locator("#recentList .recent-row", { hasText: title }).locator(".session-harness");
+  await expect(recent("claude one")).toHaveText("Claude");
+  await expect(recent("codex one")).toHaveText("Codex");
+  await expect(recent("paladin one")).toHaveText("Paladin");
 });
 
-test("Recents stays one flat list with engine chips", async ({ page }) => {
-  await setup(page);
-  await expect(page.locator("#recentList .project-engine-label")).toHaveCount(0);
-  const codex = page.locator("#recentList .recent-row", { hasText: "codex one" });
-  await expect(codex.locator(".session-harness")).toBeVisible();
-  await expect(codex.locator(".session-harness")).toHaveText("Codex");
-});
+// hue reads a computed "rgb(r, g, b)" and says which of the three families it is.
+function hue(color: string): "purple" | "gray" | "orange" | "other" {
+  const [r, g, b] = (color.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+  if (Math.max(r, g, b) - Math.min(r, g, b) < 28) return "gray";
+  if (b > r && r > g) return "purple";
+  if (r > g && g > b && r - b > 70) return "orange";
+  return "other";
+}
 
-test("search keeps the sections and folding hides them with the project", async ({ page }) => {
+for (const theme of ["light", "dark"] as const) {
+  test(`Paladin is purple, Codex gray and Claude orange (${theme})`, async ({ page }) => {
+    await setup(page);
+    await page.evaluate((t) => document.documentElement.classList.toggle("dark", t === "dark"), theme);
+    const colour = (id: string) =>
+      page
+        .locator(`#recentList .recent-row:has([data-recent="${id}"]) .session-harness`)
+        .evaluate((el) => getComputedStyle(el).color);
+    expect(hue(await colour("p-paladin"))).toBe("purple");
+    expect(hue(await colour("p-codex"))).toBe("gray");
+    expect(hue(await colour("p-claude"))).toBe("orange");
+  });
+}
+
+test("search keeps the flat list and folding hides it with the project", async ({ page }) => {
   await setup(page);
   await page.fill("#searchInput", "codex");
   const project = page.locator('.project[data-cwd="/work/mixed"]');
-  await expect(project.locator(".project-engine-label")).toHaveText(["Codex"]);
+  await expect(project.locator("[data-session]")).toHaveText(["codex one", "codex two"]);
   await page.fill("#searchInput", "");
   await project.locator(".project-head").click();
-  await expect(project.locator(".project-engine-label").first()).toBeHidden();
+  await expect(project.locator("[data-session]").first()).toBeHidden();
   await project.locator(".project-head").click();
-  await expect(project.locator(".project-engine-label").first()).toBeVisible();
+  await expect(project.locator("[data-session]").first()).toBeVisible();
 });
