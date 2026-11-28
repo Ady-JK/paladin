@@ -72,7 +72,7 @@ separate setup command, not a JSONL method.
 | `sessionImages` | `{sessionId,cwd?}` | `ImagesView` (`latestUser`, `images[]` of `{index,role,path,name?}`): just the image rows, so a finished turn does not re-download the transcript to find a screenshot |
 | `saveAttachment` | `{sessionId,cwd?,name,data}` (base64, up to 10 MiB decoded) | Session-owned attachment reference |
 | `saveTaggedImage` | `{sessionId,cwd?,path}` | Copies a user-selected absolute image path (up to 4 MiB) into the session; returns its attachment reference, or null for a non-image |
-| `sessionImage` | `{sessionId,cwd?,path}` (path must occur in session history) | Image data URL |
+| `sessionImage` | `{sessionId,cwd?,path}` (path must occur in session history or a completed live Codex image generation) | Validated image data URL; completed Codex `image_generation` results may reference their external `saved_path` |
 | `sessionTodos` | `{sessionId,cwd?}` | `TodoEntry[]` (`content,status`): the agent's todo list for the panel above the composer; empty before it plans |
 | `sessionUsage` | `{sessionId,cwd?}` | `SessionUsage` (`sessionId,model,contextWindow,contextKnown,calls,promptTokens,completionTokens,reasoningTokens,cacheReadTokens,cacheWriteTokens,cacheHitSum?,cacheHitCalls?,totalTokens,lastInputTokens,contextTokens?,cost,listCost,hasCost,costEstimated?,trackedSpend?,unpricedCalls?,fillPercent?` + per-model `models[]` + per-day `daily[]`; `trackedSpend` combines reported charges with estimated prices; `unpricedCalls` marks an incomplete total. `promptTokens` is a call's whole input, cache reads and writes included, whatever the provider's own convention (Anthropic's `input_tokens` leaves them out; the core adds them back), so `totalTokens` is prompt plus completion and the uncached input is `promptTokens - cacheReadTokens - cacheWriteTokens`. The cache hit rate is `cacheHitSum / cacheHitCalls`: each call that reported its cache adds its own share (cache-read tokens over that call's prompt, 0..1), so every call weighs the same; absent `cacheHitCalls` means no call reported a cache. `fillPercent` is the last call's input tokens over the window, omitted when the model's window is unknown. A Codex session reports its own context: `contextTokens` is what Codex says the conversation holds (its newest response's total), `contextWindow` is the window Codex runs the model with, and `fillPercent` is the one over the other; before Codex has reported a window the model's last reported one is used, else none; a Codex session also carries `limits:[{label,usedPercent,resetsAt?}]`, the plan's usage windows ("Session" for the five hours, "Weekly", "Monthly"), read from `account/rateLimits/read` at the end of each turn and at most once a minute otherwise, absent when the account has none) |
 | `budgetGet` | `{sessionId?,cwd?}` | `BudgetView` (`defaultUsd,sessionUsd,effectiveUsd,spentUsd,hasCost,calls`); `calls` counts model calls that reported usage, so `hasCost:false` with `calls>0` means the provider sends no cost; `sessionUsd` is `null` when the session inherits the default; `effectiveUsd` `0` means no limit. Without `sessionId` only the default is reported |
@@ -723,6 +723,11 @@ The renderer paints transcripts in pages: `attach` and
 with the previous `start` loads older rows. `sessionImages` returns
 just the image rows, which is what a finished turn needs to mount a
 screenshot without downloading the transcript.
+
+The host serves cold pages from a derived index of physical-turn byte
+offsets and rendering metadata. Legacy sessions build that index once;
+missing or stale indexes rebuild from `messages.jsonl`. This is an
+implementation detail and does not change row ordinals or the wire shape.
 
 `sessionHistory` rows set `incomplete: true` throughout a stopped/failed persisted
 turn (including pre-steer rows on older pages), so partial work stays expanded.

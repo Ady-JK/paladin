@@ -115,13 +115,16 @@ protocol; use stderr or the `logging.go` logger.
 anywhere, and no router (screens are divs toggled with `hidden`/`flex`). Shared mutable
 state lives in the single `src/core/state.ts` object, mutated directly to keep modules
 cycle-free. `src/core/api.ts` is the only place allowed to call `window.paladin.invoke`;
-feature modules go through it. Event routing lives in `src/features/live.ts`, which keeps
-a detached DOM root per session so background sessions keep rendering, and
-`turnView.ts`, which ignores any event with `seq <= lastSeq` so a re-attach never
-double-paints. Coalesce delta paints to one per ~50 ms, and skip them entirely while a
-turn is detached (repaint on attach). Transcripts are paged:
+feature modules go through it. Event routing lives in `src/features/live.ts`; hidden
+sessions keep compact turn data without building chat rows. `turnView.ts` creates its
+renderer on mount and ignores any event with `seq <= lastSeq` so a re-attach never
+double-paints. Coalesce delta paints to one per ~50 ms, preserve completed Markdown
+blocks, and paint only the changing tail. Hidden views catch up when shown. Sidebar
+activity uses keyed subscriptions; catalog changes reconcile keyed rows. Transcripts are paged:
 `attach` returns a `HistoryPage`, older rows come from `sessionHistoryPage`, and a
-finished turn fetches only `sessionImages` instead of the whole transcript.
+finished turn fetches only `sessionImages` instead of the whole transcript. The derived
+`messages.index.json` stores turn offsets and rendering metadata, avoiding full
+transcript decoding for cold page and image reads; legacy sessions build it once.
 
 **Browser surfaces.** There is no separate Chat window. Websites are tabs in the agent
 side pane (`src/features/sidePane.ts`): the title-bar **Web** menu (`src/features/web.ts`)

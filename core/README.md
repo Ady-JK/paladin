@@ -90,6 +90,7 @@ The data root is `PALADIN_DATA_DIR` when set, otherwise the OS configuration dir
   sessions/<workspace>/<session>/
     meta.json             session identity and settings
     messages.jsonl        persisted conversation and compaction records
+    messages.index.json   derived turn offsets, row counts and image references
     usage.json            usage ledger
     active-turn.json      in-progress recovery journal when present
     attachments/          copied user attachments
@@ -110,7 +111,9 @@ The core maintains several related but separate stores. Provider metadata and se
 
 Undo uses snapshots managed under the data directory. Every user turn takes a start snapshot, and a completed mutating turn takes an end snapshot, so each turn's edits are computed from its own start/end pair; every turn is revertible, however many there are. Snapshot availability and coverage are reported to the UI, and reverting is coordinated with session state. Workspace files and the session's own transcript are different kinds of state: deleting or reverting one should not be described as automatically deleting every other store.
 
-Completed turns also record an end snapshot for change summaries. Read-only turns do not claim workspace edits, and later changes do not alter completed summaries. Attribution in a shared workspace is best effort: simultaneous edits during a mutating turn can still appear in that turn, and older snapshots may lack an end boundary. History reads keep a bounded in-memory cache that is invalidated when the transcript file changes.
+Completed turns also record an end snapshot for change summaries. Read-only turns do not claim workspace edits, and later changes do not alter completed summaries. Attribution in a shared workspace is best effort: simultaneous edits during a mutating turn can still appear in that turn, and older snapshots may lack an end boundary.
+
+Paged history seeks to indexed physical turns rather than decoding the full transcript on cache misses. The derived `messages.index.json` survives restarts, updates after appends and replacements, and is rejected if file identity, size or modification time changes. A missing or invalid index is rebuilt from the authoritative transcript; existing sessions pay that migration cost once. Pages retain turn alignment and cross-page tool, question and statistics context. Image lookups and Codex recovery candidate discovery use the same metadata. APIs that explicitly request full history still use the bounded decoded-history cache.
 
 ## Working on the core
 
