@@ -171,14 +171,32 @@ func (r *AgentRuntime) SessionHistoryPage(sessionID, cwd string, limit, before i
 	if err != nil {
 		return session.HistoryPage{}, err
 	}
-	turns, err := r.historyCache.read(sess)
+	visibleBefore := -1
+	if sess.Meta.Revert != nil {
+		visibleBefore = sess.Meta.Revert.Index
+	}
+	window, err := sess.HistoryWindow(limit, before, visibleBefore)
 	if err != nil {
 		return session.HistoryPage{}, err
 	}
 	r.checkCodexRepair(sess)
-	msgs, statsAt := transcript.Flatten(turns)
-	page := session.HistoryPageStats(visibleMessages(sess.Meta, annotateHarness(sess.Meta, msgs)), statsAt, limit, before)
-	if err := annotateProtection(sess, page.Messages, turns); err != nil {
+	msgs, statsAt := transcript.Flatten(window.Turns)
+	if window.NextStats != nil {
+		if statsAt == nil {
+			statsAt = map[int]*transcript.TurnStats{}
+		}
+		statsAt[window.NextStatsAt] = window.NextStats
+	}
+	count := len(msgs)
+	context := make([]transcript.Message, 0, count+len(window.Replies))
+	context = append(context, msgs...)
+	context = append(context, window.Replies...)
+	msgs = annotateHarness(sess.Meta, context)[:count]
+	if visibleBefore >= window.MessageOffset && visibleBefore < window.MessageOffset+len(msgs) {
+		msgs = msgs[:visibleBefore-window.MessageOffset]
+	}
+	page := session.HistoryWindowView(msgs, statsAt, window)
+	if err := annotateProtectionAt(sess, page.Messages, window.Turns, window.MessageOffset); err != nil {
 		markProtectionUnknown(page.Messages)
 	}
 	return page, nil
@@ -195,12 +213,19 @@ func (r *AgentRuntime) SessionImages(sessionID, cwd string) (session.ImagesView,
 	if err != nil {
 		return session.ImagesView{}, err
 	}
-	turns, err := r.historyCache.read(sess)
+	visibleBefore := -1
+	if sess.Meta.Revert != nil {
+		visibleBefore = sess.Meta.Revert.Index
+	}
+	latest, images, err := sess.ImageReferences(visibleBefore)
 	if err != nil {
 		return session.ImagesView{}, err
 	}
-	msgs, _ := transcript.Flatten(turns)
-	return session.ImagesViewOf(visibleMessages(sess.Meta, msgs)), nil
+	view := session.ImagesView{LatestUser: latest, Images: []session.ImageRef{}}
+	for _, image := range images {
+		view.Images = append(view.Images, session.ImageRef{Index: image.Index, Role: image.Role, Path: image.Path, Name: image.Name})
+	}
+	return view, nil
 }
 
 // SessionTodos returns the session's activity list for the UI's todo

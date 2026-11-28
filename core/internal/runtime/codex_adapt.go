@@ -282,7 +282,7 @@ func (r *AgentRuntime) repairCodexSession(cwd, sessionID, threadID string) {
 	if err != nil {
 		return
 	}
-	msgs, err := sess.History()
+	msgs, err := sess.RepairCandidates()
 	if err != nil {
 		return
 	}

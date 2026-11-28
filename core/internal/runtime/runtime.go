@@ -89,7 +89,8 @@ func (s Settings) lspDiagnostics() bool { return s.LspDiagnostics == nil || *s.L
 
 type AgentRuntime struct {
 	dataDir         string
-	liveTrees       sync.Map // repo dir -> *liveTree, see currentTree
+	liveTrees       sync.Map     // repo dir -> *liveTree, see currentTree
+	compares        compareCache // tree pair -> what changed, see compare
 	config          config.Config
 	settingsMu      sync.Mutex
 	settingsCacheMu sync.Mutex

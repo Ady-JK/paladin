@@ -54,6 +54,10 @@ func saveProtection(dir string, value session.SnapshotProtection) error {
 }
 
 func annotateProtection(sess transcript.Session, rows []session.HistoryMessage, turns []transcript.Turn) error {
+	return annotateProtectionAt(sess, rows, turns, 0)
+}
+
+func annotateProtectionAt(sess transcript.Session, rows []session.HistoryMessage, turns []transcript.Turn, offset int) error {
 	entries, err := readProtection(sess.Dir)
 	if err != nil {
 		return fmt.Errorf("read snapshot status: %w", err)
@@ -72,7 +76,7 @@ func annotateProtection(sess transcript.Session, rows []session.HistoryMessage, 
 		}
 	}
 	starts := map[int]bool{}
-	pos := 0
+	pos := offset
 	for _, turn := range turns {
 		if len(turn.Messages) > 0 && turn.Messages[0].Role == transcript.RoleUser && !turn.Messages[0].Replay && !session.IsNotifyMessage(turn.Messages[0]) {
 			starts[pos] = true

@@ -1,15 +1,111 @@
 package runtime
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Ady-JK/paladin/core/internal/agent"
 	"github.com/Ady-JK/paladin/core/internal/media"
+	"github.com/Ady-JK/paladin/core/internal/session"
 	"github.com/Ady-JK/paladin/core/internal/transcript"
 )
+
+func TestSessionImageReadsLiveCodexGenerationBeforePersist(t *testing.T) {
+	rt, _ := testRuntime(t)
+	id, cwd := openCodex(t, rt)
+	const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lXcAAAAASUVORK5CYII="
+	data, err := base64.StdEncoding.DecodeString(pixel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "live.png")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]string{"status": "completed", "saved_path": path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub, runs, log := newTestHub(t, 1)
+	rt.hub = hub
+	release := make(chan struct{})
+	defer close(release)
+	runs.behavior["draw"] = func(ctx context.Context, gate func(func() error), tx chan<- agent.ChatChunk) (agent.ChatOutcome, error) {
+		tx <- agent.ChatChunk{Tool: &agent.ToolActivity{ID: "img", Name: "image_generation", Status: session.ToolOK, Result: string(body)}}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return agent.ChatOutcome{}, nil
+	}
+	submit(t, hub, id, "draw")
+	log.waitFor(t, "generated image", func(events []TurnEvent) bool {
+		for _, event := range events {
+			if event.Tool != nil && event.Tool.ID == "img" {
+				return true
+			}
+		}
+		return false
+	})
+	url, err := rt.SessionImage(id, cwd, path)
+	if err != nil || !strings.HasPrefix(url, "data:image/png;base64,") {
+		t.Fatalf("live image: %v", err)
+	}
+	if _, err := rt.SessionImage(id, cwd, filepath.Join(t.TempDir(), "unknown.png")); err == nil {
+		t.Fatal("accepted unrecorded path")
+	}
+}
+
+func TestSessionImageReadsOnlyCompletedCodexGenerationPaths(t *testing.T) {
+	rt, _ := testRuntime(t)
+	id, cwd := openCodex(t, rt)
+	const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lXcAAAAASUVORK5CYII="
+	data, err := base64.StdEncoding.DecodeString(pixel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "generated.png")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := rt.transcripts.Load(cwd, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, status    string
+		failed, allowed bool
+	}{
+		{"read", "completed", false, false},
+		{"image_generation", "in_progress", false, false},
+		{"image_generation", "completed", true, false},
+		{"image_generation", "completed", false, true},
+	} {
+		body, err := json.Marshal(map[string]string{"status": tc.status, "saved_path": path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stored.ReplaceTurns([]transcript.Turn{{Messages: []transcript.Message{{Role: transcript.RoleTool, Name: &tc.name, Content: string(body), IsError: tc.failed}}}}); err != nil {
+			t.Fatal(err)
+		}
+		url, err := rt.SessionImage(id, cwd, path)
+		if tc.allowed && (err != nil || !strings.HasPrefix(url, "data:image/png;base64,")) {
+			t.Fatalf("completed image: %v", err)
+		}
+		if !tc.allowed && err == nil {
+			t.Fatalf("accepted %+v", tc)
+		}
+	}
+	other, otherCwd := openCodex(t, rt)
+	if _, err := rt.SessionImage(other, otherCwd, path); err == nil {
+		t.Fatal("accepted another session's image")
+	}
+}
 
 func TestTaggedImageIsCopiedFromOutsideWorkspace(t *testing.T) {
 	const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lXcAAAAASUVORK5CYII="
@@ -72,6 +168,18 @@ func TestSessionAttachmentCopiesAndRestrictsImage(t *testing.T) {
 	dataURL, err := rt.SessionImage(sess.SessionID, dir, ref.Path)
 	if err != nil || !strings.HasPrefix(dataURL, "data:image/png;base64,") {
 		t.Fatalf("image URL: %v", err)
+	}
+	// Replayed context is hidden from the image list, but its recorded path
+	// remains readable (for example, an earlier generated screenshot link).
+	if err := stored.ReplaceTurns([]transcript.Turn{{Messages: []transcript.Message{{Role: transcript.RoleUser, Replay: true, Attachments: []media.Attachment{*ref}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.SessionImage(sess.SessionID, dir, ref.Path); err != nil {
+		t.Fatalf("recorded replay image: %v", err)
+	}
+	images, err := rt.SessionImages(sess.SessionID, dir)
+	if err != nil || len(images.Images) != 0 {
+		t.Fatalf("hidden replay image: %+v %v", images, err)
 	}
 	if _, err := rt.SessionImage(sess.SessionID, dir, "/tmp/elsewhere.png"); err == nil {
 		t.Fatal("outside path accepted")

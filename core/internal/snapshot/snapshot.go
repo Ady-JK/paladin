@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -493,6 +494,72 @@ func (r *Repo) Changed(ctx context.Context, from, to string) ([]string, error) {
 		return nil, err
 	}
 	return splitNul(out), nil
+}
+
+// Delta is one path that differs between two trees.
+type Delta struct {
+	Path string
+	// Before and After are the path's "mode hash" entry in the older and the
+	// newer tree, "" where it is absent: the same form Entries returns.
+	Before, After string
+	// Added and Removed count changed lines. Counted is false for a binary
+	// file, which has none.
+	Added, Removed int
+	Counted        bool
+}
+
+// Compare lists every path that differs between two trees, with its entry on
+// each side and its line counts, from one git call. Changed plus two Entries
+// calls answered the same question with three process launches, and a long
+// session asks it for every turn.
+func (r *Repo) Compare(ctx context.Context, from, to string) ([]Delta, error) {
+	if from == to {
+		return nil, nil
+	}
+	out, err := r.git(ctx, nil, "diff", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--raw", "--numstat", "--no-abbrev", from, to)
+	if err != nil {
+		return nil, err
+	}
+	return parseCompare(splitNul(out)), nil
+}
+
+// parseCompare reads `git diff -z --raw --numstat`: first one pair of
+// tokens per path (":oldmode newmode oldhash newhash status", then the path),
+// then one token per path ("added\tremoved\tpath", "-" for both when binary).
+func parseCompare(tokens []string) []Delta {
+	var deltas []Delta
+	at := map[string]int{}
+	for i := 0; i < len(tokens); i++ {
+		if strings.HasPrefix(tokens[i], ":") {
+			fields := strings.Fields(tokens[i][1:])
+			if len(fields) < 5 || i+1 >= len(tokens) {
+				break
+			}
+			d := Delta{Path: tokens[i+1]}
+			if fields[4][0] != 'A' {
+				d.Before = fields[0] + " " + fields[2]
+			}
+			if fields[4][0] != 'D' {
+				d.After = fields[1] + " " + fields[3]
+			}
+			at[d.Path] = len(deltas)
+			deltas = append(deltas, d)
+			i++
+			continue
+		}
+		parts := strings.SplitN(tokens[i], "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		n, ok := at[parts[2]]
+		added, errA := strconv.Atoi(parts[0])
+		removed, errR := strconv.Atoi(parts[1])
+		if !ok || errA != nil || errR != nil {
+			continue
+		}
+		deltas[n].Added, deltas[n].Removed, deltas[n].Counted = added, removed, true
+	}
+	return deltas
 }
 
 // DiffFile returns a unified patch for one recorded file between two

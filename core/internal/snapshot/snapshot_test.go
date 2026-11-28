@@ -442,3 +442,73 @@ func TestRestoreKeepsAFolderHoldingIgnoredFiles(t *testing.T) {
 		t.Fatal("restore deleted an ignored file")
 	}
 }
+
+func TestCompareGivesEntriesAndLineCountsInOneCall(t *testing.T) {
+	r, dir := setup(t)
+	write(t, dir, "keep.txt", "same\n")
+	write(t, dir, "edit.txt", "a\nb\nc\n")
+	write(t, dir, "gone.txt", "one\ntwo\n")
+	before := snap(t, r)
+	write(t, dir, "edit.txt", "a\nB\nc\nd\ne\n")
+	if err := os.Remove(filepath.Join(dir, "gone.txt")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "new file.txt", "x\ny\n")
+	after := snap(t, r)
+
+	got, err := r.Compare(context.Background(), before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := map[string]Delta{}
+	for _, d := range got {
+		byPath[d.Path] = d
+	}
+	if len(byPath) != 3 {
+		t.Fatalf("want 3 changed paths, got %+v", got)
+	}
+	if d := byPath["edit.txt"]; !d.Counted || d.Added != 3 || d.Removed != 1 || d.Before == "" || d.After == "" || d.Before == d.After {
+		t.Fatalf("edit.txt = %+v", d)
+	}
+	if d := byPath["gone.txt"]; !d.Counted || d.Added != 0 || d.Removed != 2 || d.Before == "" || d.After != "" {
+		t.Fatalf("gone.txt = %+v", d)
+	}
+	if d := byPath["new file.txt"]; !d.Counted || d.Added != 2 || d.Removed != 0 || d.Before != "" || d.After == "" {
+		t.Fatalf("new file.txt = %+v", d)
+	}
+	// The entries match what Entries reports, so callers can compare them.
+	entries, err := r.Entries(context.Background(), before, []string{"edit.txt", "new file.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byPath["edit.txt"].Before != entries["edit.txt"] || byPath["new file.txt"].Before != entries["new file.txt"] {
+		t.Fatalf("entries differ: %+v vs %+v", byPath, entries)
+	}
+	if same, err := r.Compare(context.Background(), after, after); err != nil || same != nil {
+		t.Fatalf("a tree against itself has no changes: %v %v", same, err)
+	}
+}
+
+func TestParseCompareHandlesBinaryAndAwkwardPaths(t *testing.T) {
+	got := parseCompare([]string{
+		":100644 100644 aaa bbb M", "pic.png",
+		":000000 100644 000 ccc A", "tab\tname.txt",
+		":100644 000000 ddd 000 D", ":colon.txt",
+		"-\t-\tpic.png",
+		"4\t1\ttab\tname.txt",
+		"0\t7\t:colon.txt",
+		"3\t3\tnot-listed.txt",
+	})
+	if len(got) != 3 {
+		t.Fatalf("got %+v", got)
+	}
+	if got[0].Path != "pic.png" || got[0].Counted || got[0].Before != "100644 aaa" || got[0].After != "100644 bbb" {
+		t.Fatalf("binary: %+v", got[0])
+	}
+	if got[1].Path != "tab\tname.txt" || !got[1].Counted || got[1].Added != 4 || got[1].Removed != 1 || got[1].Before != "" {
+		t.Fatalf("tab in name: %+v", got[1])
+	}
+	if got[2].Path != ":colon.txt" || got[2].Added != 0 || got[2].Removed != 7 || got[2].After != "" {
+		t.Fatalf("leading colon: %+v", got[2])
+	}
+}

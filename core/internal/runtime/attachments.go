@@ -14,6 +14,7 @@ import (
 
 	"github.com/Ady-JK/paladin/core/internal/atomicfile"
 	"github.com/Ady-JK/paladin/core/internal/media"
+	"github.com/Ady-JK/paladin/core/internal/session"
 	"github.com/Ady-JK/paladin/core/internal/transcript"
 )
 
@@ -155,6 +156,32 @@ func (r *AgentRuntime) SessionImage(sessionID, cwd, path string) (string, error)
 	if err != nil {
 		return "", err
 	}
+	// Codex saves generated images outside Paladin's session directory. Only
+	// accept the exact path of a successful generation in this session, from
+	// either its live replay or its persisted transcript (including old turns).
+	if sess.Meta.Harness != nil && sess.Meta.Harness.Name == HarnessCodex && filepath.IsAbs(path) {
+		allowed := false
+		att, err := r.hub.Attach(sessionID, func() (any, error) {
+			var err error
+			allowed, err = sess.GeneratedImage(path)
+			return nil, err
+		})
+		if err != nil {
+			return "", err
+		}
+		for _, event := range att.Events {
+			if tool := event.Tool; tool != nil && tool.Status == session.ToolOK && transcript.GeneratedImagePath(tool.Name, tool.Result) == path {
+				allowed = true
+			}
+		}
+		if allowed {
+			image, err := media.Read(path)
+			if err != nil {
+				return "", err
+			}
+			return image.DataURL()
+		}
+	}
 	rel, err := filepath.Rel(sess.Dir, path)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("image is outside session")
@@ -185,20 +212,12 @@ func (r *AgentRuntime) SessionImage(sessionID, cwd, path string) (string, error)
 		}
 	}
 	// Otherwise, only paths recorded in this session's transcript are readable.
-	turns, err := r.historyCache.read(sess)
+	image, err := sess.RecordedImage(path)
 	if err != nil {
 		return "", err
 	}
-	msgs, _ := transcript.Flatten(turns)
-	for _, msg := range msgs {
-		if msg.Image != nil && msg.Image.Path == path {
-			return msg.Image.DataURL()
-		}
-		for _, attachment := range msg.Attachments {
-			if attachment.Image != nil && attachment.Image.Path == path {
-				return attachment.Image.DataURL()
-			}
-		}
+	if image != nil {
+		return image.DataURL()
 	}
 	return "", fmt.Errorf("image not found in session")
 }

@@ -18,6 +18,10 @@ const maxSessionDiff = 256 * 1024
 type ChangedFile struct {
 	Path   string `json:"path"`
 	Status string `json:"status"`
+	// Added and Removed count changed lines. They are absent for a file with
+	// no line counts (a binary one) or when the comparison could not be read.
+	Added   *int `json:"added,omitempty"`
+	Removed *int `json:"removed,omitempty"`
 }
 
 func canChangeFiles(name, args string) bool {
@@ -84,12 +88,146 @@ func changeStatus(f fileState) string {
 	return "modified"
 }
 
-func changeFiles(states map[string]fileState) []ChangedFile {
-	files := make([]ChangedFile, 0, len(states))
-	for path, st := range states {
-		files = append(files, ChangedFile{Path: path, Status: changeStatus(st)})
+func changedFile(d snapshot.Delta) ChangedFile {
+	f := ChangedFile{Path: d.Path, Status: changeStatus(fileState{first: d.Before, last: d.After})}
+	if d.Counted {
+		added, removed := d.Added, d.Removed
+		f.Added, f.Removed = &added, &removed
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return f
+}
+
+// compareCacheSize bounds how many tree comparisons are remembered; the whole
+// cache is dropped when it fills, which is rare and cheap to rebuild.
+const compareCacheSize = 512
+
+// compareCache remembers what changed between two trees. A tree id names
+// fixed content, so a comparison never goes stale: it is asked for again on
+// every refresh of the change list, for every open diff, and each answer used
+// to cost three git launches per turn.
+type compareCache struct {
+	mu sync.Mutex
+	m  map[string][]snapshot.Delta
+}
+
+func (c *compareCache) lookup(key string) ([]snapshot.Delta, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	d, ok := c.m[key]
+	return d, ok
+}
+
+func (c *compareCache) store(key string, d []snapshot.Delta) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil || len(c.m) >= compareCacheSize {
+		c.m = make(map[string][]snapshot.Delta)
+	}
+	c.m[key] = d
+}
+
+// compare is Repo.Compare through the cache. The returned slice is shared:
+// callers must not change it.
+func (r *AgentRuntime) compare(ctx context.Context, repo *snapshot.Repo, from, to string) ([]snapshot.Delta, error) {
+	key := repo.Dir() + "\x00" + from + "\x00" + to
+	if d, ok := r.compares.lookup(key); ok {
+		return d, nil
+	}
+	d, err := repo.Compare(ctx, from, to)
+	if err != nil {
+		return nil, err
+	}
+	r.compares.store(key, d)
+	return d, nil
+}
+
+// compareWorkers is how many git comparisons run at once when a cold change
+// list needs many of them.
+const compareWorkers = 4
+
+// prefetchCompares fills the cache for many tree pairs at a few git processes
+// at a time, instead of one after another. A pair that fails is left for
+// compare to report when it is asked for that pair.
+func (r *AgentRuntime) prefetchCompares(ctx context.Context, repo *snapshot.Repo, pairs [][2]string) {
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, compareWorkers)
+	seen := map[[2]string]bool{}
+	for _, pair := range pairs {
+		if seen[pair] || pair[0] == pair[1] {
+			continue
+		}
+		seen[pair] = true
+		if _, ok := r.compares.lookup(repo.Dir() + "\x00" + pair[0] + "\x00" + pair[1]); ok {
+			continue
+		}
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			_, _ = r.compare(ctx, repo, pair[0], pair[1])
+		}()
+	}
+	wg.Wait()
+}
+
+func hasPath(deltas []snapshot.Delta, path string) bool {
+	for _, d := range deltas {
+		if d.Path == path {
+			return true
+		}
+	}
+	return false
+}
+
+// fileSpan is a file's state across the session and the two trees that
+// bracket every change to it: the start of the first turn that touched it and
+// the end of the last.
+type fileSpan struct {
+	state    fileState
+	from, to string
+}
+
+// sessionFiles lists the files whose last state differs from their first, each
+// with its line counts over its span. A file touched by one turn shares that
+// turn's comparison, so only a file touched by several turns costs another
+// (once: later refreshes find it in the cache). Counts are an extra, so a
+// comparison that cannot be read leaves them out rather than hiding the list.
+func (r *AgentRuntime) sessionFiles(ctx context.Context, repo *snapshot.Repo, all map[string]fileSpan) []ChangedFile {
+	paths := make([]string, 0, len(all))
+	for path, span := range all {
+		if span.state.first != span.state.last {
+			paths = append(paths, path)
+		}
+	}
+	sort.Strings(paths)
+	spans := make([][2]string, len(paths))
+	for i, path := range paths {
+		spans[i] = [2]string{all[path].from, all[path].to}
+	}
+	r.prefetchCompares(ctx, repo, spans)
+	files := make([]ChangedFile, 0, len(paths))
+	bySpan := map[[2]string]map[string]snapshot.Delta{}
+	for _, path := range paths {
+		span := all[path]
+		f := ChangedFile{Path: path, Status: changeStatus(span.state)}
+		key := [2]string{span.from, span.to}
+		index, seen := bySpan[key]
+		if !seen {
+			if deltas, err := r.compare(ctx, repo, span.from, span.to); err == nil {
+				index = make(map[string]snapshot.Delta, len(deltas))
+				for _, d := range deltas {
+					index[d.Path] = d
+				}
+			}
+			bySpan[key] = index
+		}
+		if d, ok := index[path]; ok && d.Counted {
+			added, removed := d.Added, d.Removed
+			f.Added, f.Removed = &added, &removed
+		}
+		files = append(files, f)
+	}
 	return files
 }
 
@@ -152,31 +290,6 @@ func turnCallIDs(msgs []transcript.Message, turns []TurnSnapshot) map[int][]stri
 	return out
 }
 
-// turnStates compares two trees and returns each path's first and last
-// entry, so a created/deleted/modified status can be derived.
-func turnStates(ctx context.Context, repo *snapshot.Repo, from, to string) (map[string]fileState, error) {
-	changed, err := repo.Changed(ctx, from, to)
-	if err != nil {
-		return nil, err
-	}
-	if len(changed) == 0 {
-		return nil, nil
-	}
-	before, err := repo.Entries(ctx, from, changed)
-	if err != nil {
-		return nil, err
-	}
-	after, err := repo.Entries(ctx, to, changed)
-	if err != nil {
-		return nil, err
-	}
-	states := make(map[string]fileState, len(changed))
-	for _, p := range changed {
-		states[p] = fileState{first: before[p], last: after[p]}
-	}
-	return states, nil
-}
-
 // liveTreeTTL bounds how long a working-folder snapshot is reused while a turn
 // runs. Every change-list and per-file diff request needs the folder as it is
 // now, and a snapshot walks the whole tree and writes a commit. A busy turn
@@ -232,7 +345,11 @@ func (r *AgentRuntime) SessionChanges(sessionID, cwd string) (SessionChangesView
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	var current string
-	all := map[string]fileState{}
+	type step struct {
+		ts TurnSnapshot
+		to string
+	}
+	var steps []step
 	for i, ts := range turns {
 		// A completed turn with no tool calls cannot have edited files.
 		if !mutating[ts.Turn] && !(i == len(turns)-1 && r.hub.runningCanChangeFiles(sessionID)) {
@@ -251,26 +368,37 @@ func (r *AgentRuntime) SessionChanges(sessionID, cwd string) (SessionChangesView
 			}
 			to = current
 		}
-		states, err := turnStates(ctx, repo, ts.Tree, to)
+		steps = append(steps, step{ts, to})
+	}
+	pairs := make([][2]string, len(steps))
+	for i, st := range steps {
+		pairs[i] = [2]string{st.ts.Tree, st.to}
+	}
+	r.prefetchCompares(ctx, repo, pairs)
+	all := map[string]fileSpan{}
+	for _, st := range steps {
+		ts, to := st.ts, st.to
+		deltas, err := r.compare(ctx, repo, ts.Tree, to)
 		if err != nil {
 			return view, err
 		}
-		if len(states) > 0 {
-			view.Turns = append(view.Turns, ChangeTurn{Turn: ts.Turn, Files: changeFiles(states), CallIDs: callIDs[ts.Turn]})
-			for path, state := range states {
-				if previous, ok := all[path]; ok {
-					state.first = previous.first
-				}
-				all[path] = state
+		if len(deltas) == 0 {
+			continue
+		}
+		files := make([]ChangedFile, 0, len(deltas))
+		for _, d := range deltas {
+			files = append(files, changedFile(d))
+			span := fileSpan{state: fileState{first: d.Before, last: d.After}, from: ts.Tree, to: to}
+			if previous, ok := all[d.Path]; ok {
+				span.state.first = previous.state.first
+				span.from = previous.from
 			}
+			all[d.Path] = span
 		}
+		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+		view.Turns = append(view.Turns, ChangeTurn{Turn: ts.Turn, Files: files, CallIDs: callIDs[ts.Turn]})
 	}
-	for path, state := range all {
-		if state.first == state.last {
-			delete(all, path)
-		}
-	}
-	view.Files = changeFiles(all)
+	view.Files = r.sessionFiles(ctx, repo, all)
 	return view, nil
 }
 
@@ -315,35 +443,25 @@ func (r *AgentRuntime) SessionDiff(sessionID, cwd string, turn int, path string)
 			}
 			end = current
 		}
-		paths, err := repo.Changed(ctx, ts.Tree, end)
+		deltas, err := r.compare(ctx, repo, ts.Tree, end)
 		if err != nil {
 			return SessionDiffView{}, err
 		}
-		for _, changed := range paths {
-			if changed == path {
-				if from == "" {
-					from = ts.Tree
-				}
-				to = end
-				break
+		if hasPath(deltas, path) {
+			if from == "" {
+				from = ts.Tree
 			}
+			to = end
 		}
 	}
 	if from == "" {
 		return SessionDiffView{}, fmt.Errorf("file was not changed by this session in the selected scope")
 	}
-	changed, err := repo.Changed(ctx, from, to)
+	deltas, err := r.compare(ctx, repo, from, to)
 	if err != nil {
 		return SessionDiffView{}, err
 	}
-	found := false
-	for _, p := range changed {
-		if p == path {
-			found = true
-			break
-		}
-	}
-	if !found {
+	if !hasPath(deltas, path) {
 		return SessionDiffView{}, fmt.Errorf("file was not changed by this session in the selected scope")
 	}
 	view := SessionDiffView{Path: path}
