@@ -59,6 +59,13 @@ func TestStdioRevertAndRecover(t *testing.T) {
 	if files := changes["files"].([]any); len(files) != 1 || files[0].(map[string]any)["status"] != "created" {
 		t.Fatalf("session changes %v", changes)
 	}
+	// The list carries each file's line counts, so no diff is needed to show them.
+	for _, f := range append(changes["files"].([]any), changes["turns"].([]any)[0].(map[string]any)["files"].([]any)...) {
+		file := f.(map[string]any)
+		if file["added"] != float64(1) || file["removed"] != float64(0) {
+			t.Fatalf("line counts of %v", file)
+		}
+	}
 	diff := h.call("sessionDiff", map[string]any{"sessionId": sid, "path": "a.txt", "turn": 0})["result"].(map[string]any)
 	if !strings.Contains(diff["patch"].(string), "+agent") {
 		t.Fatalf("session diff %v", diff)
