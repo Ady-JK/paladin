@@ -24,8 +24,8 @@ export function persistentCookie(cookie: Cookie, nowSeconds: number): CookiesSet
     // to every subdomain.
     ...(cookie.hostOnly ? {} : { domain: cookie.domain }),
     path,
-    secure: cookie.secure,
-    httpOnly: cookie.httpOnly,
+    ...(cookie.secure === undefined ? {} : { secure: cookie.secure }),
+    ...(cookie.httpOnly === undefined ? {} : { httpOnly: cookie.httpOnly }),
     sameSite: cookie.sameSite,
     expirationDate: nowSeconds + KEEP_DAYS * 86400,
   };

@@ -12,11 +12,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { HostEvent } from "./turnNotify";
+import { type HostMessage } from "../contracts/host";
+import { decodeHostLine } from "./sidecarProtocol";
 
-// HostMessage is one line from the host: a reply ({id, ok,
-// result|error}) or an event ({event, sessionId, ...}).
-export type HostMessage = HostEvent & { id?: string | number; ok?: boolean; result?: unknown; error?: unknown };
+export type { HostMessage } from "../contracts/host";
 
 type Backoff = {
   initialMs: number;
@@ -243,6 +242,16 @@ export class Sidecar {
     this.spawnHost(false);
   }
 
+  // Delayed event responses belong to one child. A restart must not send them
+  // to a replacement process that may have reused the original request ID.
+  bindCurrentProcess(): Sidecar["invoke"] {
+    const child = this.child;
+    return (method, params, deadlineMs) => {
+      if (this.child !== child) return Promise.reject(new Error("agent-host process changed"));
+      return this.invoke(method, params, deadlineMs);
+    };
+  }
+
   invoke(method: string, params: unknown = {}, deadlineMs = deadlineFor(method, this.deadlines)): Promise<unknown> {
     const stdin = this.running ? this.child?.stdin : null;
     if (!stdin?.writable) {
@@ -288,10 +297,19 @@ export class Sidecar {
     if (!child || !this.running) return Promise.resolve();
     return new Promise((resolve) => {
       const hardKill = setTimeout(() => child.kill("SIGKILL"), graceMs);
-      child.once("exit", () => {
+      const finish = (): void => {
         clearTimeout(hardKill);
+        child.removeListener("exit", finish);
+        child.removeListener("error", onError);
         resolve();
-      });
+      };
+      const onError = (): void => {
+        // A failed spawn has no PID and emits no exit event. An error on
+        // an existing process still requires waiting for its exit.
+        if (child.pid === undefined) finish();
+      };
+      child.once("exit", finish);
+      child.on("error", onError);
       child.stdin?.end();
     });
   }
@@ -324,15 +342,22 @@ export class Sidecar {
       const max = this.options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
       const splitter = new LineSplitter(
         max,
-        (line) => this.handleLine(line),
+        (line) => {
+          // An event callback can replace the child while one chunk drains.
+          if (this.child === child) this.handleLine(line);
+        },
         () => {
+          if (this.child !== child) return;
           // The host's framing cannot be trusted any more; a restart makes
           // the client re-sync, as after a crash.
           this.log(`[agent-host] a line exceeded ${max} bytes; restarting the host`);
           child.kill("SIGKILL");
         },
       );
-      child.stdout.on("data", (chunk: Buffer) => splitter.push(chunk));
+      child.stdout.on("data", (chunk: Buffer) => {
+        // A retired child's pipe may still deliver a queued data callback.
+        if (this.child === child) splitter.push(chunk);
+      });
     }
     if (isRestart && child.pid !== undefined) {
       void this.announceWhenReady(child);
@@ -343,47 +368,50 @@ export class Sidecar {
   // it answers, so the client's re-sync is not lost to a host that is
   // still starting. A host that dies first is never announced.
   private async announceWhenReady(child: ChildProcess): Promise<void> {
-    for (let tries = 0; tries < READY_TRIES && this.child === child; tries++) {
+    for (let tries = 0; tries < READY_TRIES && this.awaitingAnnouncement(child); tries++) {
       try {
         await this.invoke("ping", {}, READY_PING_MS);
-        if (this.child === child) this.options.onRestart();
+        if (this.awaitingAnnouncement(child)) this.options.onRestart();
         return;
       } catch {
         // Not up yet, or gone: the loop condition decides.
       }
     }
-    if (this.child === child) {
+    if (this.awaitingAnnouncement(child)) {
       this.log("[agent-host] restarted host never answered a ping; announcing anyway");
       this.options.onRestart();
     }
   }
 
+  // stop keeps the child current while it drains final replies, so identity
+  // alone would let a late ping answer announce a host that is shutting down.
+  private awaitingAnnouncement(child: ChildProcess): boolean {
+    return this.child === child && !this.stopping;
+  }
+
   private handleLine(line: string): void {
-    if (!line.trim()) return;
-    let msg: unknown;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      this.rejectMalformed(line);
-      return;
+    const decoded = decodeHostLine(line);
+    switch (decoded.kind) {
+      case "ignore":
+        return;
+      case "invalidJson":
+        this.rejectMalformed(line);
+        return;
+      case "unexpectedValue":
+        this.log(`[agent-host] unexpected line: ${line.slice(0, 200)}`);
+        return;
+      case "event":
+        this.options.onEvent(decoded.message);
+        return;
+      case "malformedReply":
+        this.settle(decoded.id, this.malformed(decoded.id));
+        return;
+      case "reply": {
+        const error = decoded.error === null ? null : new Error(decoded.error);
+        this.settle(decoded.id, error, decoded.result);
+        return;
+      }
     }
-    if (typeof msg !== "object" || msg === null || Array.isArray(msg)) {
-      this.log(`[agent-host] unexpected line: ${line.slice(0, 200)}`);
-      return;
-    }
-    const reply = msg as HostMessage;
-    if (typeof reply.event === "string") {
-      this.options.onEvent(reply);
-      return;
-    }
-    if (reply.id === undefined) return;
-    const id = String(reply.id);
-    if (typeof reply.ok !== "boolean") {
-      this.settle(id, this.malformed(id));
-      return;
-    }
-    const error = reply.ok ? null : new Error(errorText(reply.error));
-    this.settle(id, error, reply.result);
   }
 
   // rejectMalformed fails the call a broken line was meant for, when its
@@ -431,14 +459,6 @@ export class Sidecar {
       if (!this.stopping) this.spawnHost(true);
     }, delay);
   }
-}
-
-function errorText(error: unknown): string {
-  if (typeof error === "string" && error) return error;
-  if (typeof error === "object" && error !== null && typeof (error as { message?: unknown }).message === "string") {
-    return (error as { message: string }).message;
-  }
-  return "agent error";
 }
 
 // paladinDataDir mirrors config.DataDir in the Go core, so Electron main

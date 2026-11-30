@@ -15,30 +15,33 @@ import {
   session,
   shell,
   WebContentsView,
-  type IpcMainInvokeEvent,
 } from "electron";
 import { absolutePath, externalUrl } from "./ipcArgs";
 import { noteFor } from "./turnNotify";
 import { agentHostFile, Sidecar, type HostMessage } from "./sidecar";
 import { hostCommand, hostEnv, validateConnection, type CoreConnection } from "./remote";
+import { CoreHost } from "./coreHost";
 import {
   allowedGuestUrl,
   allowedPersonalPopup,
   guestPermissionAllowed,
   validGuestPartition,
-  validSessionId,
   validViewName,
 } from "./guestPolicy";
-import { BrowserManager, type BrowserRequest, type BrowserState, type EgressSetup } from "./browser";
+import { BrowserManager, type BrowserState, type EgressSetup } from "./browser";
 import { VoiceManager } from "./voice";
-import { remoteOpenRefusal } from "./browserPolicy";
 import { runBrowserSmoke } from "./browserSmoke";
 import { runWindowSmoke } from "./smokeTest";
 import { refuseAll } from "./browserEgress";
 import { keepLogins } from "./sessionCookies";
-import { appFrameNavigationAllowed, appNavigationAllowed, isMainWindowFrame } from "./mainWindowPolicy";
-
-type ViewBounds = { x: number; y: number; width: number; height: number };
+import { appFrameNavigationAllowed, appNavigationAllowed } from "./mainWindowPolicy";
+import { createTrustedIpc } from "./trustedIpc";
+import { isViewBounds } from "./browserIpc";
+import { registerBrowserIpc } from "./browserUiIpc";
+import { HostEventBuffer } from "./hostEventBuffer";
+import { createHostEventDelivery } from "./hostEventDelivery";
+import { sendDesktopEvent } from "./desktopEvents";
+import { type BrowserBounds as ViewBounds } from "../contracts/browser";
 
 // Match Chrome's wheel behaviour: interpolate ticks instead of snapping.
 // (Harmless if the platform already defaults to smooth scrolling.)
@@ -130,8 +133,7 @@ function agentBin(): string {
   return path.join(HERE, "..", "..", "core", "bin", agentHostFile());
 }
 
-let connection: CoreConnection = { mode: "local" };
-let agent: Sidecar;
+let core: CoreHost<Sidecar>;
 
 function connectionFile(): string {
   return path.join(app.getPath("userData"), "core-connection.json");
@@ -150,13 +152,13 @@ function createAgent(selected: CoreConnection): Sidecar {
   const sidecar = new Sidecar({
     ...hostCommand(selected, agentBin()),
     env: hostEnv(selected),
-    // A host still being tried (see switchConnection) is not the live one.
+    // A host still being tried is not the live one.
     onEvent: (msg) => {
-      if (agent === sidecar) forwardEvent(msg);
+      if (core.host === sidecar) hostEvents.push(msg);
     },
     onGiveUp: () => {
-      if (agent === sidecar) {
-        liveWindow()?.webContents.send("agent:event", {
+      if (core.host === sidecar) {
+        sendDesktopEvent(liveWindow()?.webContents, "agent:event", {
           event: "host/failed",
           message: "The agent host keeps crashing and was stopped. Restart Paladin to try again.",
         });
@@ -164,44 +166,16 @@ function createAgent(selected: CoreConnection): Sidecar {
     },
     // The renderer re-reads sessions and ends any interrupted turns.
     onRestart: () => {
-      if (agent === sidecar) liveWindow()?.webContents.send("agent:event", { event: "host/restarted" });
+      if (core.host === sidecar)
+        sendDesktopEvent(liveWindow()?.webContents, "agent:event", { event: "host/restarted" });
     },
   });
   return sidecar;
 }
 
-async function switchConnection(next: CoreConnection): Promise<CoreConnection> {
-  const checked = validateConnection(next);
-  const candidate = createAgent(checked);
-  candidate.start();
-  try {
-    const ping = await candidate.invoke("ping", {}, 12_000);
-    if (!ping || typeof ping !== "object" || (ping as { ok?: unknown }).ok !== true) {
-      throw new Error("remote core did not answer ping");
-    }
-  } catch (error) {
-    await candidate.stop(1_000);
-    throw error;
-  }
-  const file = connectionFile();
-  const pending = `${file}.tmp`;
-  try {
-    fs.writeFileSync(pending, JSON.stringify(checked), { mode: 0o600 });
-    fs.renameSync(pending, file);
-  } catch (error) {
-    await candidate.stop(1_000);
-    throw error;
-  }
-  await agent.stop(10_000);
-  connection = checked;
-  agent = candidate;
-  liveWindow()?.webContents.send("agent:event", { event: "host/restarted" });
-  return checked;
-}
-
 function forwardBrowserState(event: BrowserState): void {
   try {
-    liveWindow()?.webContents.send("agent:event", event);
+    sendDesktopEvent(liveWindow()?.webContents, "agent:event", event);
   } catch {
     /* renderer reloading */
   }
@@ -209,72 +183,34 @@ function forwardBrowserState(event: BrowserState): void {
 
 const browsers = new BrowserManager(liveWindow, forwardBrowserState, smokeEgress);
 // Voice keeps one Moonshine helper alive only while dictation is warm.
-// Events go straight to the window that captured the audio.
+// Resolve the current window per event so closing/reopening does not retain it.
 const voice = new VoiceManager();
 voice.onEvent = (event) => {
   try {
-    liveWindow()?.webContents.send("voice:event", event);
+    sendDesktopEvent(liveWindow()?.webContents, "voice:event", event);
   } catch {
     /* renderer reloading */
   }
 };
-let nextUIBrowserID = 0;
-
-function requireSessionId(value: unknown): string {
-  if (!validSessionId(value)) throw new Error("browser: invalid session");
-  return value;
-}
-
-function isViewBounds(value: unknown): value is ViewBounds {
-  if (typeof value !== "object" || value === null) return false;
-  const { x, y, width, height } = value as Record<string, unknown>;
-  const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
-  return finite(x) && finite(y) && finite(width) && finite(height) && width >= 0 && height >= 0;
-}
 
 function liveWindow(): BrowserWindow | null {
   return win && !win.isDestroyed() ? win : null;
 }
 
-// Streaming deltas are merged for one short tick before crossing IPC.
-// Each event used to be its own renderer wake-up even though the
-// renderer coalesces paints anyway; a fast model can emit dozens per
-// second per turn.
-const STREAM_FLUSH_MS = 16;
-type StreamMessage = HostMessage & { delta?: string; reasoning?: string };
-let streamQueue: StreamMessage[] = [];
-let streamTimer: NodeJS.Timeout | null = null;
-
-function flushStreamEvents(): void {
-  if (streamTimer) {
-    clearTimeout(streamTimer);
-    streamTimer = null;
-  }
-  const queued = streamQueue;
-  streamQueue = [];
-  for (const msg of queued) sendToRenderer(msg);
-}
-
-function queueStreamEvent(msg: HostMessage): void {
-  const next = msg as StreamMessage;
-  const field = next.event === "chat/delta" ? "delta" : "reasoning";
-  const last = streamQueue[streamQueue.length - 1];
-  if (last && last.event === next.event && last.sessionId === next.sessionId && last.turnId === next.turnId) {
-    const before = typeof last[field] === "string" ? last[field] : "";
-    const more = typeof next[field] === "string" ? next[field] : "";
-    last[field] = before + more;
-    last.seq = next.seq;
-  } else {
-    streamQueue.push({ ...next });
-  }
-  if (!streamTimer) streamTimer = setTimeout(flushStreamEvents, STREAM_FLUSH_MS);
-}
+const deliverHostEvent = createHostEventDelivery({
+  currentHost: () => ({ invoke: core.host.bindCurrentProcess() }),
+  isRemote: () => core.connection.mode === "ssh",
+  execute: (request) => browsers.execute(request),
+  forward: sendToRenderer,
+  onReplyError: (error) => console.error("browser reply failed", error),
+});
+const hostEvents = new HostEventBuffer(deliverHostEvent);
 
 function sendToRenderer(msg: HostMessage): void {
   const w = liveWindow();
   if (w) {
     try {
-      w.webContents.send("agent:event", msg);
+      sendDesktopEvent(w.webContents, "agent:event", msg);
     } catch {
       // Renderer is reloading; it re-attaches on boot.
     }
@@ -293,38 +229,6 @@ function sendToRenderer(msg: HostMessage): void {
 
 const liveNotifications = new Set<Notification>();
 
-function forwardEvent(msg: HostMessage): void {
-  if (msg.event === "chat/delta" || msg.event === "chat/reasoning") {
-    queueStreamEvent(msg);
-    return;
-  }
-  // Anything that is not streamed text must arrive after the text that
-  // preceded it, so drain the queue first.
-  flushStreamEvents();
-  if (msg.event === "browser/request") {
-    if (typeof msg.id !== "string" || typeof msg.sessionId !== "string" || typeof msg.action !== "string") return;
-    const req = msg as BrowserRequest;
-    if (connection.mode === "ssh") {
-      // A remote core does not decide this computer's network access.
-      req.privateNetwork = false;
-      const refusal = req.action === "open" && typeof req.url === "string" ? remoteOpenRefusal(req.url) : "";
-      if (refusal) {
-        void agent
-          .invoke("browserReply", { id: req.id, ok: false, error: refusal })
-          .catch((error: unknown) => console.error("browser reply failed", error));
-        return;
-      }
-    }
-    void browsers
-      .execute(req)
-      .then((reply) =>
-        agent.invoke("browserReply", reply).catch((error: unknown) => console.error("browser reply failed", error)),
-      );
-    return;
-  }
-  sendToRenderer(msg);
-}
-
 function openSessionFromNotification(sessionId: string): void {
   const w = liveWindow();
   if (!w) {
@@ -335,7 +239,7 @@ function openSessionFromNotification(sessionId: string): void {
   if (w.isMinimized()) w.restore();
   w.show();
   w.focus();
-  w.webContents.send("app:open-session", sessionId);
+  sendDesktopEvent(w.webContents, "app:open-session", sessionId);
 }
 
 // Guest pages get a plain Chrome UA (no Electron token): heavy sites
@@ -513,7 +417,7 @@ function reportViewState(name: string, view: WebContentsView): void {
     if (contents.isDestroyed()) return;
     const tracked = views.get(name);
     if (tracked && /^https?:/i.test(contents.getURL())) tracked.url = contents.getURL();
-    w.webContents.send("views:state", {
+    sendDesktopEvent(w.webContents, "views:state", {
       name,
       url: contents.getURL(),
       title: contents.getTitle(),
@@ -671,6 +575,7 @@ function createWindow(): void {
     show: false,
     webPreferences: {
       preload: path.join(HERE, "preload.js"),
+      nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
       nodeIntegrationInSubFrames: true,
@@ -746,7 +651,7 @@ function createWindow(): void {
     }, 2000);
   });
   const notifyResized = (): void => {
-    win?.webContents.send("window:resized");
+    sendDesktopEvent(win?.webContents, "window:resized");
   };
   // The renderer only needs to know when maximized flips, not every frame of a drag.
   win.on("maximize", notifyResized);
@@ -777,29 +682,21 @@ app
     // Older builds opened a Chromium debugging port and left its address
     // here; nothing listens now, so a stale file would only mislead.
     fs.rmSync(path.join(app.getPath("userData"), "DevToolsActivePort"), { force: true });
-    connection = loadConnection();
-    agent = createAgent(connection);
-    if (!process.argv.includes("--smoke-browser")) agent.start();
+    core = new CoreHost(loadConnection(), {
+      createHost: createAgent,
+      connectionFile,
+      onChanged: () => sendDesktopEvent(liveWindow()?.webContents, "agent:event", { event: "host/restarted" }),
+    });
+    if (!process.argv.includes("--smoke-browser")) core.host.start();
 
-    function handleTrusted<T extends unknown[], R>(
-      channel: string,
-      handler: (event: IpcMainInvokeEvent, ...args: T) => R,
-    ): void {
-      ipcMain.handle(channel, (event, ...args: unknown[]) => {
-        if (!isMainWindowFrame(event.sender, event.senderFrame, win?.webContents, win?.webContents.mainFrame)) {
-          console.error(`[ipc] refused ${channel} from ${event.senderFrame?.url ?? "unknown frame"}`);
-          throw new Error("privileged IPC requires the Paladin main frame");
-        }
-        return handler(event, ...(args as T));
-      });
-    }
+    const { handle: handleTrusted, on: onTrusted } = createTrustedIpc(ipcMain, () => win?.webContents);
 
-    handleTrusted("core:connection", () => connection);
-    handleTrusted("core:setConnection", (_e, value: unknown) => switchConnection(validateConnection(value)));
+    handleTrusted("core:connection", () => core.connection);
+    handleTrusted("core:setConnection", (_e, value: unknown) => core.switchTo(validateConnection(value)));
 
     handleTrusted("agent:invoke", (_e, method: unknown, params: unknown) => {
       if (typeof method !== "string" || !method) throw new Error("agent:invoke needs a method name");
-      return agent.invoke(method, params);
+      return core.host.invoke(method, params);
     });
 
     handleTrusted("app:metrics", () => {
@@ -904,42 +801,12 @@ app
       return true;
     });
 
-    handleTrusted("browser:open", async (_e, sessionId: unknown, url: unknown) => {
-      if (!validSessionId(sessionId) || typeof url !== "string") throw new Error("browser: invalid arguments");
-      // A URL typed in the pane follows the same private-network switch
-      // as the agent's requests; without an answer the last one stands.
-      const tools = (await agent.invoke("toolsList", {}, 3000).catch(() => null)) as {
-        behavior?: { webPrivateNetwork?: boolean };
-      } | null;
-      if (tools?.behavior && connection.mode === "local") {
-        browsers.setPrivateNetwork(tools.behavior.webPrivateNetwork === true);
-      }
-      const reply = await browsers.execute({
-        event: "browser/request",
-        id: `ui-${++nextUIBrowserID}`,
-        sessionId,
-        action: "open",
-        url,
-      });
-      if (!reply.ok) throw new Error(reply.error ?? "browser open failed");
-      return reply.result;
+    registerBrowserIpc({
+      handle: handleTrusted,
+      browsers,
+      toolsList: () => core.host.invoke("toolsList", {}, 3000),
+      isLocal: () => core.connection.mode === "local",
     });
-    handleTrusted("browser:show", (_e, sessionId: unknown) => {
-      if (sessionId !== null && !validSessionId(sessionId)) throw new Error("browser: invalid session");
-      return browsers.show(sessionId);
-    });
-    handleTrusted("browser:setBounds", (_e, bounds: unknown) => {
-      if (!isViewBounds(bounds)) throw new Error("browser: invalid bounds");
-      return browsers.setBounds(bounds);
-    });
-    handleTrusted("browser:drop", (_e, sessionId: unknown) => {
-      browsers.drop(requireSessionId(sessionId));
-      return true;
-    });
-    handleTrusted("browser:pick", (_e, sessionId: unknown) => browsers.pick(requireSessionId(sessionId)));
-    handleTrusted("browser:cancelPick", (_e, sessionId: unknown) => browsers.cancelPick(requireSessionId(sessionId)));
-    handleTrusted("browser:getNotes", (_e, sessionId: unknown) => browsers.getNotes(requireSessionId(sessionId)));
-    handleTrusted("browser:clearNotes", (_e, sessionId: unknown) => browsers.clearNotes(requireSessionId(sessionId)));
 
     handleTrusted("voice:overview", () => voice.overview());
     handleTrusted("voice:start", (_e, modelId: unknown) => {
@@ -957,9 +824,7 @@ app
     handleTrusted("voice:openFolder", () => voice.openModelsFolder());
     // Audio is high-frequency, so it uses a fire-and-forget channel rather
     // than a request/reply for every 100 ms chunk.
-    ipcMain.on("voice:audio", (event, samples: unknown) => {
-      if (!win || !isMainWindowFrame(event.sender, event.senderFrame, win.webContents, win.webContents.mainFrame))
-        return;
+    onTrusted("voice:audio", (_event, samples: unknown) => {
       if (!(samples instanceof Float32Array)) return;
       voice.audio(samples);
     });
@@ -970,7 +835,7 @@ app
       void runBrowserSmoke(browsers, liveWindow, smokeEgress).then(
         () => {
           console.log(
-            "[browser smoke] PASS: two sessions, Playwright actions, screenshot, element picker and web-site policy",
+            "[browser smoke] PASS: isolated sessions, tabs/popups, frames, forms, drag/scroll, transfers, dialogs, viewport, handoff, annotations and network policy",
           );
           app.exit(0);
         },
@@ -982,7 +847,7 @@ app
     }
     // Headless smoke: --smoke-test loads the window, pings the sidecar
     // over JSONL, reports, and exits (non-zero on any failure).
-    if (process.argv.includes("--smoke-test")) runWindowSmoke(win, agent);
+    if (process.argv.includes("--smoke-test")) runWindowSmoke(win, core.host);
     app.on("activate", () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -1004,8 +869,14 @@ app.on("before-quit", (event) => {
   voice.dispose();
   void browsers.stop();
   for (const partition of guestPartitions) void session.fromPartition(partition).cookies.flushStore();
-  if (quitting || !agent.running) return;
+  if (quitting || !core) return;
   quitting = true;
   event.preventDefault();
-  void agent.stop(8000).then(() => app.quit());
+  void core.close(8000).then(
+    () => app.quit(),
+    (error: unknown) => {
+      console.error("[core] shutdown failed:", error);
+      app.quit();
+    },
+  );
 });

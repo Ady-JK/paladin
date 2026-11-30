@@ -2,24 +2,9 @@
 // (main shows them only while the window is unfocused or closed).
 // Pure so it can be tested without Electron.
 
-// HostEvent is the part of a sidecar event the notifier reads; every
-// field is optional because events arrive as untrusted JSON.
-export interface HostEvent {
-  event?: unknown;
-  sessionId?: unknown;
-  tool?: { name?: string; status?: string };
-  approval?: { id?: string; state?: string; command?: string; path?: string };
-  budget?: { state?: string; spent?: number; limit?: number };
-  turn?: {
-    cancelled?: boolean;
-    stopped?: boolean;
-    display?: string;
-    message?: string;
-    error?: string;
-    parentSessionId?: string;
-  };
-  [extra: string]: unknown;
-}
+import { type HostEvent } from "../contracts/host";
+
+export type { HostEvent } from "../contracts/host";
 
 export interface TurnNote {
   sessionId: string;

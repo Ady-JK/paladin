@@ -1,13 +1,21 @@
 // Preload: the only bridge between renderer and Electron main.
 // Renderer gets window.paladin; nothing else leaks (sandbox + isolation on).
 
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer as electronIpcRenderer } from "electron";
+import { type PaladinBridge } from "../contracts/desktopBridge";
+import { type DesktopIpcRenderer, type DesktopIpcRequests } from "../contracts/desktopIpc";
+import { type VoiceEvent } from "../contracts/voice";
+
+const ipcRenderer: DesktopIpcRenderer = electronIpcRenderer;
+type ConnectionInput = Parameters<DesktopIpcRequests["core:setConnection"]>[0];
 
 const listeners = new Set<(msg: unknown) => void>();
 let armed = false;
 
 // arm installs the single agent:event listener on first subscribe and
 // fans every turn event out to the onEvent subscribers.
+// It belongs to the window's preload lifetime. Unsubscribing removes the
+// callback; later subscribers reuse the same transport listener.
 function arm(): void {
   if (armed) return;
   armed = true;
@@ -27,7 +35,7 @@ if (process.isMainFrame)
     invoke: (method: string, params: unknown = {}) => ipcRenderer.invoke("agent:invoke", method, params),
     core: {
       connection: () => ipcRenderer.invoke("core:connection"),
-      setConnection: (value: unknown) => ipcRenderer.invoke("core:setConnection", value),
+      setConnection: (value: ConnectionInput) => ipcRenderer.invoke("core:setConnection", value),
     },
 
     // onEvent subscribes to every turn event (chat/*, turn/*) for every
@@ -46,7 +54,7 @@ if (process.isMainFrame)
     },
 
     takePendingOpen: (): Promise<string | null> => ipcRenderer.invoke("app:takePendingOpen"),
-    metrics: (): Promise<{ cpu: number; rss: number; procs: number }> => ipcRenderer.invoke("app:metrics"),
+    metrics: () => ipcRenderer.invoke("app:metrics"),
 
     views: {
       ensure: (name: string, url: string, partition: string) =>
@@ -69,6 +77,10 @@ if (process.isMainFrame)
     },
 
     browser: {
+      action: (sessionId: string, request: Record<string, unknown>) =>
+        ipcRenderer.invoke("browser:action", sessionId, request),
+      control: (sessionId: string, control: "agent" | "user") =>
+        ipcRenderer.invoke("browser:control", sessionId, control),
       open: (sessionId: string, url: string) => ipcRenderer.invoke("browser:open", sessionId, url),
       show: (sessionId: string | null) => ipcRenderer.invoke("browser:show", sessionId),
       setBounds: (bounds: { x: number; y: number; width: number; height: number }) =>
@@ -88,8 +100,8 @@ if (process.isMainFrame)
       stop: () => ipcRenderer.invoke("voice:stop"),
       cancel: () => ipcRenderer.invoke("voice:cancel"),
       openFolder: () => ipcRenderer.invoke("voice:openFolder"),
-      onEvent: (cb: (msg: unknown) => void): (() => void) => {
-        const fn = (_e: unknown, msg: unknown): void => cb(msg);
+      onEvent: (cb: (msg: VoiceEvent) => void): (() => void) => {
+        const fn = (_e: unknown, msg: VoiceEvent): void => cb(msg);
         ipcRenderer.on("voice:event", fn);
         return () => ipcRenderer.removeListener("voice:event", fn);
       },
@@ -114,4 +126,4 @@ if (process.isMainFrame)
         return () => ipcRenderer.removeListener("window:resized", fn);
       },
     },
-  });
+  } satisfies PaladinBridge);
