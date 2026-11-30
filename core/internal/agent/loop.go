@@ -164,16 +164,11 @@ func (a *Agent) streamRound() roundResult {
 	a.thinking.Reset()
 	a.thinkingState = nil
 	a.publishLive()
-	prx := make(chan inference.Chunk, 64)
-	providerErr := make(chan error, 1)
-	streamCtx, stopStream := context.WithCancel(a.ctx)
-	defer stopStream()
-	go a.startToolStream(a.callContext(streamCtx, inference.CallAgent), prx, providerErr,
-		append([]inference.LlmMessage(nil), a.messages...),
-		append([]inference.ToolDefinition(nil), a.toolDefs...), a.session.Meta.SessionID)
+	incoming := a.startProviderStream(a.toolDefs)
+	defer incoming.cancel()
 	var stream toolRoundStream
-	a.collectToolStream(prx, &stream, stopStream)
-	stream.result.providerErr = <-providerErr
+	a.collectToolStream(incoming.chunks, &stream, incoming.cancel)
+	stream.result.providerErr = <-incoming.result
 	if stream.checkpointFailed {
 		stream.result.providerErr = nil
 	}
@@ -204,15 +199,6 @@ func (a *Agent) collectToolStream(chunks <-chan inference.Chunk, stream *toolRou
 			return
 		}
 	}
-}
-
-func (a *Agent) startToolStream(ctx context.Context, chunks chan inference.Chunk, result chan<- error, messages []inference.LlmMessage, tools []inference.ToolDefinition, sessionID string) {
-	defer close(chunks)
-	result <- guardProvider(func() error {
-		return a.TimeGen(func() error {
-			return a.provider.StreamTools(ctx, a.system, messages, tools, sessionID, chunks, a.done)
-		})
-	})
 }
 
 type toolRoundStream struct {
@@ -497,17 +483,13 @@ func (a *Agent) runPlain() error {
 }
 
 func (a *Agent) streamPlainRound() (streamed, retry bool, err error) {
-	chunks := make(chan inference.Chunk, 64)
-	providerErr := make(chan error, 1)
-	streamCtx, stopStream := context.WithCancel(a.ctx)
-	defer stopStream()
-	go a.startToolStream(a.callContext(streamCtx, inference.CallAgent), chunks, providerErr,
-		append([]inference.LlmMessage(nil), a.messages...), nil, a.session.Meta.SessionID)
-	streamed, retry, err = a.collectPlainStream(chunks)
+	incoming := a.startProviderStream(nil)
+	defer incoming.cancel()
+	streamed, retry, err = a.collectPlainStream(incoming.chunks)
 	if retry || err != nil {
 		return streamed, retry, err
 	}
-	if err := <-providerErr; err != nil {
+	if err := <-incoming.result; err != nil {
 		if inference.IsCancelled(err) || a.stopRequested() {
 			return streamed, false, turnStop{}
 		}

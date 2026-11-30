@@ -789,7 +789,7 @@ web_fetch — read a page as Markdown.
 browser — open and test the local app (or a web site) in this session's browser pane.
 - Open a running server: {"action": "open", "url": "http://127.0.0.1:8080"}.
   A web site works too ({"action": "open", "url": "https://example.com"});
-  the user is asked before the first visit to each site.
+  open each new site explicitly; page navigation stays within sites already opened.
 - Inspect controls: {"action": "snapshot"}; use the roles and names it
   reports, then {"action": "click", "role": "button", "name": "Increment"}.
   Repeating that click is valid when each click changes page state.
@@ -804,6 +804,25 @@ browser — open and test the local app (or a web site) in this session's browse
 - See the rendered page: {"action": "screenshot", "full_page": true}.
   The image is sent visually and the result includes its saved path.
   Use read on that path later if you need to inspect it again.
+- Tabs: {"action":"tabs"}, {"action":"new_tab","url":"http://localhost:8080"},
+  {"action":"switch_tab","tab_id":"ID"}, {"action":"close_tab","tab_id":"ID"}.
+  Other actions accept tab_id; omit it to use the active tab. Popups become tabs.
+- Frames: {"action":"frames"} returns frame_path selectors, outermost first.
+  Use frame_path on snapshots and element actions to target nested iframes.
+- Check/uncheck controls with action check/uncheck. Drag with action drag,
+  selector and target_selector. Scroll with delta_x/delta_y, or a locator to reveal it.
+- Wait can use wait_state hidden, attached or detached (default visible).
+- Upload: {"action":"upload","selector":"input[type=file]","file_paths":["/absolute/file"]}.
+  Downloads: action downloads lists ids/status; action download with download_id
+  saves one completed file in the session. Transfers are limited to 8 MiB.
+- Diagnostics returns bounded console messages, page errors and network statuses.
+  A JavaScript dialog pauses interaction: inspect its message and use action dialog
+  with accept true/false and optional text. Dialog with no pending dialog arms
+  a one-shot response for the next one. Do not repeat the triggering click.
+- Responsive checks: {"action":"viewport","width":390,"height":844,"mobile":true}.
+  Restore desktop metrics with width 1200, height 800 and mobile false.
+- To let the user interact, use action handoff, explain the next step, then stop
+  browser actions and wait for their reply. The user returns control from the toolbar.
 - Use {"action": "close"} when the browser pane is no longer needed.
 `
 

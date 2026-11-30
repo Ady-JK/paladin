@@ -185,3 +185,22 @@ func TestHooksTrustNeedsTheReviewedContent(t *testing.T) {
 		t.Fatal("swapped hooks run")
 	}
 }
+
+// The scope picks which file is written, so only the two known scopes may
+// reach a path; anything else must write nothing.
+func TestSetConfigRefusesAnUnknownScopeAndWritesNothing(t *testing.T) {
+	dataDir := t.TempDir()
+	m := NewManager(dataDir)
+	folder := t.TempDir()
+	for _, scope := range []string{"", "etc", "../global", "GLOBAL"} {
+		if err := m.SetConfig(scope, folder, stopHook); err == nil || !strings.Contains(err.Error(), "unknown scope") {
+			t.Fatalf("scope %q: err = %v, want an unknown scope error", scope, err)
+		}
+	}
+	if _, err := os.Stat(GlobalPath(dataDir)); err == nil {
+		t.Fatal("a refused scope wrote the global hooks file")
+	}
+	if _, err := os.Stat(FolderPath(folder)); err == nil {
+		t.Fatal("a refused scope wrote the folder hooks file")
+	}
+}

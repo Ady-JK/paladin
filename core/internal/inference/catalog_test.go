@@ -170,3 +170,14 @@ func TestParseCatalogSortsLevels(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestCatalogHonorsProxyPublishedTokenLimits(t *testing.T) {
+	_, meta, err := ParseCatalog([]byte(`{"data":[{"id":"claude-haiku-4-5-20251001","max_input_tokens":200000,"max_output_tokens":64000}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := meta["claude-haiku-4-5-20251001"]
+	if got.ContextWindow != 200000 || got.MaxOutput != 64000 {
+		t.Fatalf("proxy limits lost: %+v", got)
+	}
+}

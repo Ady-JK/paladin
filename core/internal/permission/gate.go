@@ -157,6 +157,28 @@ func (g *Gate) review(name string, raw json.RawMessage) (review, bool) {
 			return review{}, false
 		}
 		return review{kind: KindShell, command: cmd, reasons: CheckShell(cmd, g.Workspace, g.home())}, true
+	case "browser":
+		var args tools.BrowserUploadArgs
+		if json.Unmarshal(raw, &args) != nil || args.Action != "upload" {
+			return review{}, false
+		}
+		result := review{kind: KindRead}
+		for _, candidate := range args.Paths {
+			resolved, _, err := tools.ResolveScopedPath("read", "path", candidate, g.Workspace)
+			if err != nil {
+				continue
+			}
+			if result.path != "" {
+				result.path += "\n"
+			}
+			result.path += resolved
+			for _, path := range []string{resolved, tools.RealPath(resolved)} {
+				for _, reason := range CheckPath(path, false, g.home()) {
+					result.reasons = appendUnique(result.reasons, reason)
+				}
+			}
+		}
+		return result, true
 	case "write", "edit", "read", "grep", "glob", "list":
 		var a struct {
 			Path string `json:"path"`

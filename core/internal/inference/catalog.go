@@ -25,9 +25,11 @@ type CatalogMeta = config.ModelMeta
 // catalogEntry is one model of a listing. OpenCode's shape is a superset
 // of the OpenAI /v1/models object, so the plain fields work for both.
 type catalogEntry struct {
-	ID       string `json:"id"`
-	Object   string `json:"object"`
-	Capabili struct {
+	MaxInputTokens  int64  `json:"max_input_tokens"`
+	MaxOutputTokens int64  `json:"max_output_tokens"`
+	ID              string `json:"id"`
+	Object          string `json:"object"`
+	Capabili        struct {
 		Reasoning struct {
 			Supported *bool    `json:"supported"`
 			Effort    []string `json:"effort"`
@@ -248,9 +250,16 @@ func imagesKnown(entry catalogEntry) (supported, known bool) {
 func (e catalogEntry) meta(apiKeys []string) CatalogMeta {
 	levels, known := normalizeEfforts(e)
 	images, imagesKnownOK := imagesKnown(e)
+	context, output := e.Limit.Context, e.Limit.Output
+	if e.MaxInputTokens > 0 && (context <= 0 || e.MaxInputTokens < context) {
+		context = e.MaxInputTokens
+	}
+	if e.MaxOutputTokens > 0 && (output <= 0 || e.MaxOutputTokens < output) {
+		output = e.MaxOutputTokens
+	}
 	return CatalogMeta{
-		ContextWindow:   e.Limit.Context,
-		MaxOutput:       e.Limit.Output,
+		ContextWindow:   context,
+		MaxOutput:       output,
 		Protocol:        catalogProtocol(apiKeys),
 		ThinkingLevels:  levels,
 		ThinkingKnown:   known,

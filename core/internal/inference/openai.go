@@ -338,6 +338,11 @@ func (p *OpenAIProvider) newParams(system string, messages []LlmMessage, tools [
 		Model:    p.model,
 		Messages: toSDKMessages(messages, p.thinkingReplay()),
 	}
+	// A proxy may default to a different deployment's output budget. Send
+	// the catalog's actual limit so the upstream does not reject the call.
+	if p.meta.MaxOutput > 0 {
+		params.MaxTokens = openai.Int(p.meta.MaxOutput)
+	}
 	if streaming {
 		// The usage-bearing final chunk only arrives when asked for; it
 		// is a standard field, harmless on plain OpenAI endpoints too.
@@ -709,6 +714,20 @@ func (p *OpenAIProvider) ListCatalog(ctx context.Context) ([]string, map[string]
 				metadata = make(map[string]CatalogMeta)
 			}
 			metadata[m.ID] = meta
+		} else {
+			// OpenAI-compatible proxies can publish deployment-specific
+			// limits alongside ids. Keep those fields instead of discarding
+			// them and falling back to a model-family estimate.
+			var entry catalogEntry
+			if err := json.Unmarshal([]byte(m.RawJSON()), &entry); err != nil {
+				return nil, nil, RequestError(fmt.Sprintf("%s: invalid model metadata", p.name))
+			}
+			if meta := entry.meta(nil); !meta.Empty() {
+				if metadata == nil {
+					metadata = make(map[string]CatalogMeta)
+				}
+				metadata[m.ID] = meta
+			}
 		}
 		ids = append(ids, m.ID)
 	}

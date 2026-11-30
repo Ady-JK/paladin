@@ -189,3 +189,15 @@ func TestTrustProjectAlwaysTrusts(t *testing.T) {
 		t.Fatal("project tools should run")
 	}
 }
+
+func TestBrowserUploadReviewsSensitiveFiles(t *testing.T) {
+	g := &Gate{Home: "/Users/fixture", Workspace: "/workspace"}
+	review, ok := g.review("browser", json.RawMessage(`{"action":"upload","file_paths":["/Users/fixture/.ssh/id_rsa","/workspace/report.txt"]}`))
+	if !ok || len(review.reasons) == 0 || !strings.Contains(review.path, "id_rsa") {
+		t.Fatalf("sensitive upload was not identified: %+v", review)
+	}
+	safe, ok := g.review("browser", json.RawMessage(`{"action":"upload","file_paths":["/workspace/report.txt"]}`))
+	if !ok || len(safe.reasons) != 0 {
+		t.Fatalf("regular upload: %+v", safe)
+	}
+}

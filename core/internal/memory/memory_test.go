@@ -234,3 +234,22 @@ func mustApply(t *testing.T, b *Bank, target Target, cwd, content string) {
 		t.Fatal(err)
 	}
 }
+
+// A renderer chooses the target and folder, and both end up in a file path:
+// the target must be one of the three scopes and the folder only ever becomes
+// a hashed, sanitized directory name.
+func TestMemoryTargetIsAClosedSetAndProjectDirectoriesStayInside(t *testing.T) {
+	for _, bad := range []string{"", "../user", "USER.md", "projects/x", "all"} {
+		if _, err := ParseTarget(bad); err == nil {
+			t.Errorf("target %q was accepted", bad)
+		}
+	}
+	root := filepath.Join(Root("/data"), "projects")
+	for _, cwd := range []string{"/", "..", "/a/../../etc", `/a\..\b`, "/weird name/with*chars", "../../x", ""} {
+		dir := ProjectDir("/data", cwd)
+		rel, err := filepath.Rel(root, dir)
+		if err != nil || strings.HasPrefix(rel, "..") || strings.ContainsAny(rel, `/\`) {
+			t.Errorf("cwd %q maps to %q, which is not one directory inside projects", cwd, dir)
+		}
+	}
+}

@@ -1,7 +1,7 @@
 // Package harness is the contract between Paladin's conversation and an external
-// coding agent (today the Codex CLI). An agent speaks its own protocol; an
-// adapter, one package per agent, translates what it does into the vocabulary
-// Paladin's UI already draws: tool cards, questions, notices. The runtime owns the
+// coding agent, including the Codex and Claude Code CLIs. An agent speaks its own
+// protocol; an adapter, one package per agent, translates what it does into the
+// vocabulary Paladin's UI already draws: tool cards, questions, notices. The runtime owns the
 // turn plumbing (scheduling, persistence, approvals) and asks the adapter only for
 // the translation, so a new agent adds a package here and a UI module beside the
 // Codex one, and shares the rest of the app, its colours and its cards.
@@ -56,7 +56,8 @@ type Adapter interface {
 	// message the agent receives, and the short form the conversation shows.
 	QuestionReply(callID string, questions []Question, answers []Answer) (message, display string)
 	// Annotate settles, from the conversation alone, what a stored card could not
-	// know when it was written (a question the user answered later). It returns a
-	// copy; the stored messages are not touched.
+	// know when it was written (a question the user answered later). It leaves
+	// the supplied messages unchanged and may return the original slice when no
+	// annotation is needed.
 	Annotate(msgs []transcript.Message) []transcript.Message
 }
