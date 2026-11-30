@@ -20,9 +20,19 @@ import (
 	"github.com/Ady-JK/paladin/core/internal/runtime"
 )
 
-// runUnary exercises one request through the production method table.
+// Unary tests share a fixture registry; production creates one in main.
+var methods = newMethods(newTerminalHub(func(terminalEvent) {}))
+
+// Capture helpers replace os.Stdout; keep that indirection inside test fixtures.
+type currentTestStdout struct{}
+
+func (currentTestStdout) Write(data []byte) (int, error) { return os.Stdout.Write(data) }
+
+var testOutput = newProtocolOutput(currentTestStdout{})
+
+// runUnary exercises one request through the production method definitions.
 func runUnary(rt *runtime.AgentRuntime, req *Request) Response {
-	return runHandler(rt, req, parseArgs(req.Params))
+	return runHandler(rt, methods, req, parseArgs(req.Params))
 }
 
 func testRuntime(t *testing.T) *runtime.AgentRuntime {
@@ -52,13 +62,13 @@ func runTurnOut(t *testing.T, rt *runtime.AgentRuntime, p ChatParams) string {
 	t.Helper()
 	done := make(chan struct{}, 1)
 	rt.SetTurnSink(func(e runtime.TurnEvent) {
-		emit(e)
+		testOutput.emit(e)
 		if e.Event == "turn/done" {
 			done <- struct{}{}
 		}
 	})
 	return captureStdout(t, func() {
-		emit(callUnary(rt, "submit", "submitChat", p))
+		testOutput.emit(callUnary(rt, "submit", "submitChat", p))
 		select {
 		case <-done:
 		case <-time.After(20 * time.Second):
@@ -362,7 +372,7 @@ func captureStdout(t *testing.T, fn func()) string {
 	}
 	os.Stdout = w
 	fn()
-	notices.flush()
+	testOutput.notices.flush()
 	_ = w.Close()
 	os.Stdout = old
 	data := readAllPipe(r)

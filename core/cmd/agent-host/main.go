@@ -34,21 +34,25 @@ import (
 func main() {
 	dataDir := config.DataDir()
 	initLogging(dataDir)
+	output := newProtocolOutput(os.Stdout)
 	rt := runtime.New(dataDir, config.NewConfig(dataDir))
-	defer userTerminals.closeAll()
-	installTurnSink(rt)
-	installMCPSink(rt)
-	installToolsSink(rt)
-	installAgentsSink(rt)
-	installBrowserSink(rt)
+	// Direct PTY delivery retains backpressure when the renderer falls behind.
+	terminals := newTerminalHub(func(e terminalEvent) { output.emit(e) })
+	defer terminals.closeAll()
+	installTurnSink(rt, output)
+	installMCPSink(rt, output)
+	installToolsSink(rt, output)
+	installAgentsSink(rt, output)
+	installBrowserSink(rt, output)
 	rt.StartMCP()
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
-	go handleSignals(rt, sigs, os.Exit)
+	go handleSignals(rt, terminals, sigs, os.Exit)
 
 	fmt.Fprintf(os.Stderr, "agent-host ready dir=%s\n", rt.GetWorkspace())
 
-	requests := newDispatcher(rt, emitResponse, defaultLimits)
+	methods := newMethods(terminals)
+	requests := newDispatcher(rt, methods, output.emitResponse, defaultLimits)
 	err := readLines(os.Stdin, maxRequestLine, func(line []byte) {
 		if len(line) == 0 {
 			return
@@ -63,7 +67,7 @@ func main() {
 	}, func(prefix []byte) {
 		logf("WARN request line over %d bytes refused", maxRequestLine)
 		if id := requestIDFromPrefix(prefix); id != nil {
-			emitResponse(errResponse(id, fmt.Sprintf("request is larger than %d bytes", maxRequestLine)))
+			output.emitResponse(errResponse(id, fmt.Sprintf("request is larger than %d bytes", maxRequestLine)))
 		}
 	})
 	if err != nil {
@@ -72,19 +76,27 @@ func main() {
 	}
 	// The client is gone: stop every turn and let them persist.
 	rt.ShutdownTurns(20 * time.Second)
-	requests.close(10 * time.Second)
-	notices.flush()
+	// Admitted requests may still be searching sessions, so the index is
+	// released only after they finish. After a timed-out drain the process
+	// exit releases it instead of changing what those searches see.
+	if requests.close(10 * time.Second) {
+		if err := rt.ReleaseSessionIndex(); err != nil {
+			logf("WARN %v", err)
+			errlog.Global(dataRoot, "shutdown:session-index", err.Error())
+		}
+	}
+	output.notices.flush()
 }
 
 // handleSignals treats SIGTERM/SIGINT like the client hanging up: stop
 // every turn so it persists what it did, then exit cleanly.
-func handleSignals(rt *runtime.AgentRuntime, sigs <-chan os.Signal, exit func(int)) {
+func handleSignals(rt *runtime.AgentRuntime, terminals *terminalHub, sigs <-chan os.Signal, exit func(int)) {
 	sig, ok := <-sigs
 	if !ok {
 		return
 	}
 	logf("agent-host: %v, stopping turns", sig)
-	userTerminals.closeAll()
+	terminals.closeAll()
 	rt.ShutdownTurns(10 * time.Second)
 	exit(0)
 }

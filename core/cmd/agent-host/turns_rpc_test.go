@@ -78,6 +78,21 @@ func startLiveHost(t *testing.T, bin, dataDir string) *liveHost {
 	return h
 }
 
+func stopLiveHost(t *testing.T, host *liveHost) {
+	t.Helper()
+	if err := host.stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-host.exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("host did not exit after the agent turn")
+	}
+	if state := host.cmd.ProcessState; state == nil || !state.Success() {
+		t.Fatalf("host exited unsuccessfully: %v", state)
+	}
+}
+
 func (h *liveHost) send(method string, params any) string {
 	h.t.Helper()
 	h.mu.Lock()
@@ -313,6 +328,58 @@ func TestStdioShutdownPersistsRunningTurns(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("stopped turn not persisted: %v (data %s)", hist, filepath.Base(dir))
+	}
+}
+
+func TestStdioShutdownAnswersAdmittedStops(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PALADIN_CODEX_BIN", filepath.Join(root, "missing-codex"))
+	t.Setenv("PALADIN_CLAUDE_BIN", filepath.Join(root, "missing-claude"))
+	t.Setenv("PALADIN_SNAPSHOTS", "off")
+	host, release, open := setupLiveHost(t)
+	defer release()
+	sid, cwd := open()
+	host.call("submitChat", map[string]string{"sessionId": sid, "cwd": cwd, "message": "Stop before shutdown"})
+	host.event("chat/delta", sid, nil)
+	ids := make(map[string]int)
+	for range 64 {
+		ids[host.send("stopChat", map[string]string{"sessionId": sid})] = 0
+	}
+	if err := host.stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-host.exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("host did not exit after the admitted stops")
+	}
+	if state := host.cmd.ProcessState; state == nil || !state.Success() {
+		t.Fatalf("host exited unsuccessfully: %v", state)
+	}
+	host.mu.Lock()
+	lines := append([]map[string]any(nil), host.lines...)
+	host.mu.Unlock()
+	stopped := false
+	for _, line := range lines {
+		id, _ := line["id"].(string)
+		if _, expected := ids[id]; expected {
+			ids[id]++
+			if _, ok := line["result"].(bool); line["ok"] != true || !ok {
+				t.Errorf("stop response changed: %v", line)
+			}
+		}
+		if line["event"] == "turn/done" && line["sessionId"] == sid {
+			turn, _ := line["turn"].(map[string]any)
+			stopped = turn["stopped"] == true
+		}
+	}
+	for id, count := range ids {
+		if count != 1 {
+			t.Errorf("stop %s received %d responses, want one before host exit", id, count)
+		}
+	}
+	if !stopped {
+		t.Error("admitted stops and shutdown did not stop the active turn")
 	}
 }
 

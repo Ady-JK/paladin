@@ -26,9 +26,9 @@ func TestAgentsMethods(t *testing.T) {
 
 func TestAgentsChangedEventReachesStdout(t *testing.T) {
 	rt := testRuntime(t)
-	installAgentsSink(rt)
+	installAgentsSink(rt, testOutput)
 	out := captureStdout(t, func() {
-		emitAgentsEvent(runtime.AgentsEvent{Event: "agents/changed", ParentSessionID: "p1", Agent: runtime.AgentInfo{ID: "c1", Status: "running"}})
+		testOutput.emitAgentsEvent(runtime.AgentsEvent{Event: "agents/changed", ParentSessionID: "p1", Agent: runtime.AgentInfo{ID: "c1", Status: "running"}})
 	})
 	if !strings.Contains(out, `"event":"agents/changed"`) || !strings.Contains(out, `"parentSessionId":"p1"`) || !strings.Contains(out, `"agentId":"c1"`) {
 		t.Fatalf("%s", out)

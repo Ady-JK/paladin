@@ -51,7 +51,7 @@ func TestMCPMethods(t *testing.T) {
 func TestMCPStatusEventsReachStdout(t *testing.T) {
 	rt := testRuntime(t)
 	t.Cleanup(func() { rt.ShutdownTurns(3 * time.Second) })
-	installMCPSink(rt)
+	installMCPSink(rt, testOutput)
 	text := fmt.Sprintf(`{"mcpServers":{"dummy":{"command":%q}}}`, mcptest.Dummy(t))
 	out := captureStdout(t, func() {
 		mustOK(t, callUnary(rt, "1", "mcpSetConfig", map[string]any{"scope": "global", "text": text}))

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -125,12 +126,12 @@ func TestTerminalWriteNeverBlocksTheCaller(t *testing.T) {
 	}
 	defer r.Close()
 	defer w.Close()
-	entry := &terminalProcess{sessionID: "s", file: w}
+	input := newTerminalInput(w)
 	done := make(chan error, 1)
 	go func() {
 		var last error
 		for i := 0; i < 40; i++ { // far more than a pipe buffers
-			last = entry.send(strings.Repeat("x", 32*1024))
+			last = input.send(strings.Repeat("x", 32*1024))
 		}
 		done <- last
 	}()
@@ -146,9 +147,9 @@ func TestTerminalWriteDeliversQueuedInputInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := &terminalProcess{sessionID: "s", file: w}
+	input := newTerminalInput(w)
 	for _, s := range []string{"one ", "two ", "three"} {
-		if err := entry.send(s); err != nil {
+		if err := input.send(s); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -158,4 +159,34 @@ func TestTerminalWriteDeliversQueuedInputInOrder(t *testing.T) {
 	}
 	_ = w.Close()
 	_ = r.Close()
+}
+
+func TestTerminalRefusesAWorkspaceThatIsNotAnExistingAbsoluteFolder(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct{ dir, want string }{
+		"relative":   {"some/relative/dir", "absolute workspace folder"},
+		"empty":      {"", "absolute workspace folder"},
+		"missing":    {filepath.Join(dir, "missing"), "no such file"},
+		"not folder": {file, "not a folder"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			hub := newTerminalHub(func(terminalEvent) {})
+			t.Cleanup(hub.closeAll)
+			id, err := hub.start("session", tc.dir, 80, 24)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("start(%q) = %q, %v; want an error containing %q", tc.dir, id, err, tc.want)
+			}
+			hub.mu.Lock()
+			registered := len(hub.entries)
+			hub.mu.Unlock()
+			if registered != 0 {
+				t.Fatalf("a refused start left %d terminals registered", registered)
+			}
+		})
+	}
 }

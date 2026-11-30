@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Ady-JK/paladin/core/internal/runtime"
@@ -61,9 +62,8 @@ func (r *responses) count() int {
 // testMethod registers a method for one test, with its run class.
 func testMethod(t *testing.T, name string, class runClass, fn handler) {
 	t.Helper()
-	methods[name] = fn
-	methodClass[name] = class
-	t.Cleanup(func() { delete(methods, name); delete(methodClass, name) })
+	methods[name] = rpcMethod{class: class, handle: fn}
+	t.Cleanup(func() { delete(methods, name) })
 }
 
 func request(id, method string, params any) *Request {
@@ -74,7 +74,7 @@ func request(id, method string, params any) *Request {
 func newTestDispatcher(t *testing.T, rt *runtime.AgentRuntime, workers, longWorkers, maxPending int) (*dispatcher, *responses) {
 	t.Helper()
 	got := newResponses()
-	d := newDispatcher(rt, got.out, dispatchLimits{Workers: workers, LongWorkers: longWorkers, MaxPending: maxPending})
+	d := newDispatcher(rt, methods, got.out, dispatchLimits{Workers: workers, LongWorkers: longWorkers, MaxPending: maxPending})
 	t.Cleanup(func() { d.close(5 * time.Second) })
 	return d, got
 }
@@ -82,18 +82,23 @@ func newTestDispatcher(t *testing.T, rt *runtime.AgentRuntime, workers, longWork
 // Every method needs a declared run class: a new slow method must not
 // silently run inline on the request loop.
 func TestEveryMethodHasARunClass(t *testing.T) {
-	for name := range methods {
-		if _, ok := methodClass[name]; !ok {
+	for name, method := range methods {
+		switch method.class {
+		case runInline, runRead, runSession, runGlobal, runLong:
+		case runUnclassified:
 			t.Errorf("method %q has no run class", name)
+		default:
+			t.Errorf("method %q has no valid run class", name)
 		}
-	}
-	for name := range methodClass {
-		if _, ok := methods[name]; !ok {
-			t.Errorf("run class for unknown method %q", name)
+		if method.handle == nil {
+			t.Errorf("method %q has no handler", name)
+		}
+		if method.startsTurn && method.class != runSession {
+			t.Errorf("turn-start method %q must use the session lane", name)
 		}
 	}
 	for _, name := range []string{"stopChat", "cancelTurn", "answerApproval", "answerAsk", "cancelAsk", "ping"} {
-		if methodClass[name] != runInline {
+		if methods[name].class != runInline {
 			t.Errorf("control method %q must run inline", name)
 		}
 	}
@@ -200,7 +205,9 @@ func TestStopRefusesTurnRequestsStillWaiting(t *testing.T) {
 	testMethod(t, "testSlowSession", runSession, func(*runtime.AgentRuntime, args) (any, error) { <-release; return "slow", nil })
 	var submitted atomic.Int32
 	realSubmit := methods["submitChat"]
-	methods["submitChat"] = func(*runtime.AgentRuntime, args) (any, error) { submitted.Add(1); return "started", nil }
+	stubSubmit := realSubmit
+	stubSubmit.handle = func(*runtime.AgentRuntime, args) (any, error) { submitted.Add(1); return "started", nil }
+	methods["submitChat"] = stubSubmit
 	t.Cleanup(func() { methods["submitChat"] = realSubmit })
 	d, got := newTestDispatcher(t, testRuntime(t), 2, 1, 64)
 
@@ -285,7 +292,7 @@ func TestDispatcherCloseDrains(t *testing.T) {
 	release := make(chan struct{})
 	testMethod(t, "testBlock", runSession, func(*runtime.AgentRuntime, args) (any, error) { <-release; return "ok", nil })
 	got := newResponses()
-	d := newDispatcher(testRuntime(t), got.out, dispatchLimits{Workers: 1, LongWorkers: 1, MaxPending: 16})
+	d := newDispatcher(testRuntime(t), methods, got.out, dispatchLimits{Workers: 1, LongWorkers: 1, MaxPending: 16})
 	d.dispatch(request("running", "testBlock", map[string]string{"sessionId": "s"}))
 	d.dispatch(request("queued", "testBlock", map[string]string{"sessionId": "s"}))
 	time.Sleep(20 * time.Millisecond)
@@ -314,7 +321,9 @@ func TestStopDoesNotBlockTheRequestLoop(t *testing.T) {
 	release := make(chan struct{})
 	entered := make(chan struct{})
 	realSubmit := methods["submitChat"]
-	methods["submitChat"] = func(*runtime.AgentRuntime, args) (any, error) { close(entered); <-release; return "started", nil }
+	stubSubmit := realSubmit
+	stubSubmit.handle = func(*runtime.AgentRuntime, args) (any, error) { close(entered); <-release; return "started", nil }
+	methods["submitChat"] = stubSubmit
 	t.Cleanup(func() { methods["submitChat"] = realSubmit })
 	d, got := newTestDispatcher(t, testRuntime(t), 2, 1, 64)
 
@@ -338,7 +347,61 @@ func TestStopDoesNotBlockTheRequestLoop(t *testing.T) {
 
 // Slow host-sampling calls run on the worker pool, not on the request loop.
 func TestSlowControlCallsLeaveTheRequestLoop(t *testing.T) {
-	if methodClass["resources"] == runInline {
+	if methods["resources"].class == runInline {
 		t.Fatal("resources runs ps and must not answer on the request loop")
+	}
+}
+
+func TestDispatcherRunClassesPreserveRequestLoopBehavior(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		class runClass
+	}{
+		{"inline", runInline},
+		{"read", runRead},
+		{"session", runSession},
+		{"global", runGlobal},
+		{"long", runLong},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				entered, release := make(chan struct{}), make(chan struct{})
+				unblock := sync.OnceFunc(func() { close(release) })
+				testMethod(t, "testRouting", tc.class, func(*runtime.AgentRuntime, args) (any, error) {
+					close(entered)
+					<-release
+					return "done", nil
+				})
+				got := newResponses()
+				d := newDispatcher(nil, methods, got.out, dispatchLimits{Workers: 1, LongWorkers: 1, MaxPending: 8})
+				defer func() {
+					unblock()
+					d.close(time.Hour)
+					synctest.Wait()
+				}()
+				returned := make(chan struct{})
+				go func() {
+					d.dispatch(request("call", "testRouting", map[string]string{"sessionId": "session"}))
+					close(returned)
+				}()
+				<-entered
+				synctest.Wait()
+				select {
+				case <-returned:
+					if tc.class == runInline {
+						t.Error("inline dispatch returned before its handler")
+					}
+				default:
+					if tc.class != runInline {
+						t.Error("pooled dispatch waited for its handler on the request loop")
+					}
+				}
+				unblock()
+				synctest.Wait()
+				if response := got.await(t, "call", time.Hour); !response.OK || response.Result != "done" {
+					t.Fatalf("request response changed: %+v", response)
+				}
+			})
+		})
 	}
 }

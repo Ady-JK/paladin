@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 )
 
 // The app's running-jobs panel needs to see what the agent started and be
@@ -39,15 +40,69 @@ func TestStdioRunningJobsAndKill(t *testing.T) {
 		t.Fatalf("runningJobs = %v", jobs)
 	}
 	job := jobs[0].(map[string]any)
+	killed := false
+	t.Cleanup(func() {
+		if !killed {
+			// A failed assertion must not leave the fixture command running.
+			h.callRaw("killJob", map[string]any{"id": job["id"]})
+		}
+	})
 	if job["sessionId"] != sid || job["command"] != "sleep 30" {
 		t.Fatalf("job = %v", job)
+	}
+	resources := func() (bool, map[string]any) {
+		t.Helper()
+		snapshot, ok := h.call("resources", nil)["result"].(map[string]any)
+		if !ok {
+			t.Fatal("resources did not return a snapshot")
+		}
+		supported, ok := snapshot["supported"].(bool)
+		if !ok {
+			t.Fatal("resource snapshot omitted its supported flag")
+		}
+		sessions, ok := snapshot["sessions"].(map[string]any)
+		if !ok {
+			t.Fatal("resource snapshot omitted its session map")
+		}
+		return supported, sessions
+	}
+	supported, sessions := resources()
+	if supported {
+		usage, ok := sessions[sid].(map[string]any)
+		procs, counted := usage["procs"].(float64)
+		if !ok || !counted || procs < 1 {
+			t.Fatalf("running shell job is missing from session resources: %v", sessions)
+		}
+	} else {
+		t.Log("process sampling is unsupported; checking job control without resource figures")
 	}
 	res := h.call("killJob", map[string]any{"id": job["id"]})["result"].(map[string]any)
 	if res["status"] != "cancelled" {
 		t.Fatalf("killJob = %v", res)
 	}
+	killed = true
 	if left := h.call("runningJobs", map[string]any{})["result"].([]any); len(left) != 0 {
 		t.Fatalf("job still listed: %v", left)
+	}
+	if supported {
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			available, current := resources()
+			if !available {
+				t.Fatal("process sampling became unsupported after cancellation")
+			}
+			if _, live := current[sid]; !live {
+				break
+			}
+			select {
+			case <-tick.C:
+			case <-deadline.C:
+				t.Fatal("cancelled shell job stayed in the session resource snapshot")
+			}
+		}
 	}
 	if bad := h.send("killJob", map[string]any{"id": "nope"}); h.waitLine("unknown job", func(m map[string]any) bool { return m["id"] == bad })["ok"] != false {
 		t.Fatal("unknown job accepted")

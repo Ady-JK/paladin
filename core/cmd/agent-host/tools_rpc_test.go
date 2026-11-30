@@ -96,9 +96,9 @@ func TestMCPParseAndAddMethods(t *testing.T) {
 
 func TestToolsPendingEventReachesStdout(t *testing.T) {
 	rt := testRuntime(t)
-	installToolsSink(rt)
+	installToolsSink(rt, testOutput)
 	out := captureStdout(t, func() {
-		emitToolsEvent(runtime.ToolsEvent{Event: "tools/pending", SessionID: "s1", Pending: []string{"mcp__a__b"}})
+		testOutput.emitToolsEvent(runtime.ToolsEvent{Event: "tools/pending", SessionID: "s1", Pending: []string{"mcp__a__b"}})
 	})
 	if !strings.Contains(out, `"event":"tools/pending"`) || !strings.Contains(out, `"sessionId":"s1"`) {
 		t.Fatalf("%s", out)

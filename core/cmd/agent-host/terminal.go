@@ -3,9 +3,7 @@ package main
 // User terminals run with the user's normal OS permissions. They are
 // separate from the agent's permission-gated shell tool and its transcript.
 import (
-	"encoding/base64"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,69 +29,27 @@ type terminalProcess struct {
 	sessionID string
 	cmd       *exec.Cmd
 	file      *os.File
-
-	// Input is queued and written by a goroutine of its own: a PTY write
-	// blocks once the shell's input buffer is full, and the request loop
-	// that called send must not wait for that.
-	wmu    sync.Mutex
-	wq     []string
-	wbytes int
-	wbusy  bool
-}
-
-// maxQueuedInput bounds what a terminal that is not reading can hold.
-const maxQueuedInput = 1 << 20
-
-// send queues data for the terminal and returns at once.
-func (e *terminalProcess) send(data string) error {
-	e.wmu.Lock()
-	defer e.wmu.Unlock()
-	if e.wbytes+len(data) > maxQueuedInput {
-		return errors.New("terminal is not accepting input right now")
-	}
-	e.wq = append(e.wq, data)
-	e.wbytes += len(data)
-	if !e.wbusy {
-		e.wbusy = true
-		go e.drain()
-	}
-	return nil
-}
-
-func (e *terminalProcess) drain() {
-	for {
-		e.wmu.Lock()
-		if len(e.wq) == 0 {
-			e.wbusy = false
-			e.wmu.Unlock()
-			return
-		}
-		data := e.wq[0]
-		e.wq = e.wq[1:]
-		e.wbytes -= len(data)
-		e.wmu.Unlock()
-		if _, err := io.WriteString(e.file, data); err != nil {
-			e.wmu.Lock()
-			e.wq, e.wbytes, e.wbusy = nil, 0, false
-			e.wmu.Unlock()
-			return
-		}
-	}
+	input     *terminalInput
 }
 
 type terminalHub struct {
-	mu      sync.Mutex
-	entries map[string]*terminalProcess
-	emit    func(terminalEvent)
+	mu              sync.Mutex
+	entries         map[string]*terminalProcess
+	starting        map[string]int
+	closeGeneration uint64
+
+	emit     func(terminalEvent)
+	startPTY func(*exec.Cmd, *pty.Winsize) (*os.File, error)
 }
 
 func newTerminalHub(emit func(terminalEvent)) *terminalHub {
-	return &terminalHub{entries: make(map[string]*terminalProcess), emit: emit}
+	return &terminalHub{
+		entries:  make(map[string]*terminalProcess),
+		starting: make(map[string]int),
+		emit:     emit,
+		startPTY: pty.StartWithSize,
+	}
 }
-
-// Write PTY events directly to stdout. Unlike the notice queue, this
-// provides backpressure if the renderer cannot keep up with terminal output.
-var userTerminals = newTerminalHub(func(e terminalEvent) { emit(e) })
 
 func terminalShell() string {
 	if shell := os.Getenv("SHELL"); filepath.IsAbs(shell) {
@@ -139,53 +95,53 @@ func (h *terminalHub) start(sessionID, dir string, cols, rows uint16) (string, e
 		return "", errors.New("interactive terminal is not available on Windows")
 	}
 	h.mu.Lock()
-	if len(h.entries) >= 32 {
+	// In-flight spawns own slots until they fail or publish an entry.
+	total := len(h.entries)
+	for _, count := range h.starting {
+		total += count
+	}
+	if total >= 32 {
 		h.mu.Unlock()
 		return "", errors.New("too many open terminals")
 	}
-	open := 0
+	open := h.starting[sessionID]
 	for _, entry := range h.entries {
 		if entry.sessionID == sessionID {
 			open++
 		}
 	}
-	h.mu.Unlock()
 	if open >= maxTerminalsPerSession {
+		h.mu.Unlock()
 		return "", errors.New("too many open terminals for this session")
 	}
+	h.starting[sessionID]++
+	generation := h.closeGeneration
+	h.mu.Unlock()
 	cmd := exec.Command(terminalShell(), "-il")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
-	file, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
+	file, err := h.startPTY(cmd, &pty.Winsize{Cols: cols, Rows: rows})
+	var id string
+	if err == nil {
+		id = uuid.NewString()
+	}
+	h.mu.Lock()
+	h.starting[sessionID]--
+	if h.starting[sessionID] == 0 {
+		delete(h.starting, sessionID)
+	}
 	if err != nil {
+		h.mu.Unlock()
 		return "", err
 	}
-	id := uuid.NewString()
-	h.mu.Lock()
-	h.entries[id] = &terminalProcess{sessionID: sessionID, cmd: cmd, file: file}
+	entry := &terminalProcess{sessionID: sessionID, cmd: cmd, file: file, input: newTerminalInput(file)}
+	h.entries[id] = entry
+	if h.closeGeneration != generation {
+		// Apply closeAll's best-effort termination if it ran during spawn.
+		_ = killTerminalProcess(cmd)
+	}
 	h.mu.Unlock()
-	go func() {
-		buffer := make([]byte, 16*1024)
-		for {
-			n, err := file.Read(buffer)
-			if n > 0 {
-				h.emit(terminalEvent{Event: "terminal/data", SessionID: sessionID, TerminalID: id, Data: base64.StdEncoding.EncodeToString(buffer[:n])})
-			}
-			if err != nil {
-				break
-			}
-		}
-		_ = file.Close()
-		err := cmd.Wait()
-		code := 0
-		if err != nil {
-			code = cmd.ProcessState.ExitCode()
-		}
-		h.mu.Lock()
-		delete(h.entries, id)
-		h.mu.Unlock()
-		h.emit(terminalEvent{Event: "terminal/exit", SessionID: sessionID, TerminalID: id, ExitCode: &code})
-	}()
+	go h.readTerminal(id, entry)
 	return id, nil
 }
 
@@ -207,7 +163,7 @@ func (h *terminalHub) write(sessionID, id, data string) error {
 	if len(data) > 64*1024 {
 		return errors.New("terminal input is too large")
 	}
-	return entry.send(data)
+	return entry.input.send(data)
 }
 
 func (h *terminalHub) resize(sessionID, id string, cols, rows uint16) error {
@@ -232,6 +188,7 @@ func (h *terminalHub) close(sessionID, id string) error {
 func (h *terminalHub) closeAll() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.closeGeneration++
 	for _, entry := range h.entries {
 		_ = killTerminalProcess(entry.cmd)
 	}
