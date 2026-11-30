@@ -5,11 +5,12 @@
 #   make app      clean, then a fully optimised sidecar + packaged app
 #   make app-dev  quick debug sidecar + Electron against the Vite server
 #   make test     Go tests, UI typecheck and the Playwright UI suite
+#   make check    all local lint and test gates, stopping on failure
 #   make fmt      format Go and UI sources
 #   make lint     golangci-lint, deadcode and eslint/knip/prettier
 #   make clean    remove every build output
 
-.PHONY: app app-dev test fmt lint clean voice voice-all
+.PHONY: app app-dev check test fmt lint hygiene clean voice voice-all
 .DEFAULT_GOAL := app-dev
 
 ifeq ($(OS),Windows_NT)
@@ -49,9 +50,20 @@ voice:
 voice-all:
 	cd desktop-app && node scripts/voice-assets.mjs --all
 
+check:
+	$(MAKE) lint
+	$(MAKE) hygiene
+	$(MAKE) test
+
+# Offline dependency and secret checks: Go module checksums against the local
+# cache, and credential-shaped values in tracked files.
+hygiene:
+	cd core && go mod verify
+	cd desktop-app && node scripts/secret-scan.mjs
+
 test:
 	cd core && go test ./... && go build -o $(AGENT_HOST) ./cmd/agent-host
-	cd desktop-app && pnpm typecheck && pnpm test:build && pnpm build:electron && pnpm exec playwright test
+	cd desktop-app && pnpm typecheck && pnpm test:unit && pnpm test:build && pnpm build:electron && pnpm exec playwright test
 
 fmt:
 	cd core && $(GOLANGCI_LINT) fmt ./...
