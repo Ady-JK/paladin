@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"errors"
+	"io"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -20,12 +21,11 @@ func bareClient(t *testing.T, cmd *exec.Cmd) *Client {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	c := &Client{
-		cmd: cmd, stdin: stdin, stderr: &tail{max: 256},
-		pending: map[int64]chan reply{}, subs: map[string]*Subscription{}, loaded: map[string]bool{}, models: map[string]string{},
-		done: make(chan struct{}),
-	}
-	t.Cleanup(c.Close)
+	c := newClient(cmd, stdin, &tail{max: 256})
+	t.Cleanup(func() {
+		c.Close()
+		_ = cmd.Wait() // The fixture owns reaping the process it started.
+	})
 	return c
 }
 
@@ -35,10 +35,8 @@ func TestWriteToAnAppServerThatStoppedReadingFails(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("needs sleep")
 	}
-	old := writeTimeout
-	writeTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { writeTimeout = old })
 	c := bareClient(t, exec.Command("sleep", "30"))
+	c.writeTimeout = 300 * time.Millisecond
 	start := time.Now()
 	err := c.Call(context.Background(), "x", map[string]string{"blob": strings.Repeat("a", 4<<20)}, nil)
 	if err == nil || time.Since(start) > 5*time.Second {
@@ -57,10 +55,8 @@ func TestReadFailureFailsTheClient(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("needs sleep")
 	}
-	old := maxLineBytes
-	maxLineBytes = 1024
-	t.Cleanup(func() { maxLineBytes = old })
 	c := bareClient(t, exec.Command("sleep", "30"))
+	c.maxLineBytes = 1024
 	go c.read(strings.NewReader(strings.Repeat("x", 4096) + "\n"))
 	select {
 	case <-c.Done():
@@ -69,5 +65,36 @@ func TestReadFailureFailsTheClient(t *testing.T) {
 	}
 	if err := c.Err(); err == nil || errors.Is(err, ErrClosed) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestClientReadLimitsAreIndependent(t *testing.T) {
+	readerClient := func() *Client {
+		reader, stdin := io.Pipe()
+		c := newClient(&exec.Cmd{}, stdin, &tail{max: 256})
+		t.Cleanup(func() {
+			c.Close()
+			_ = reader.Close()
+		})
+		return c
+	}
+	small, normal := readerClient(), readerClient()
+	small.maxLineBytes = 1024
+	message := `{"method":"notice","params":{"threadId":"thread-a","text":"` + strings.Repeat("x", 2048) + `"}}` + "\n"
+	for _, c := range []*Client{small, normal} {
+		sub, err := c.Subscribe("thread-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sub.Close()
+		c.read(strings.NewReader(message))
+		in, ok, _ := sub.Next()
+		if c == small {
+			if ok || c.Err() == nil {
+				t.Fatal("small client did not reject an oversized line")
+			}
+		} else if !ok || in.Method != "notice" || c.Err() != nil {
+			t.Fatal("one client's smaller bound affected a normal client's messages")
+		}
 	}
 }

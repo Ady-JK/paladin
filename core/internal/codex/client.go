@@ -12,17 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
-
-// BinEnv overrides the codex executable (tests point it at a fake).
-const BinEnv = "PALADIN_CODEX_BIN"
 
 // ErrClosed is returned once the app-server process is gone.
 var ErrClosed = errors.New("codex app-server is not running")
@@ -63,6 +58,10 @@ type reply struct {
 type Client struct {
 	cmd   *exec.Cmd
 	stdin io.WriteCloser
+	// Immutable once the reader and request writers start. Tests can give one
+	// client smaller bounds without changing another live client's transport.
+	maxLineBytes int           // A full thread history can include images.
+	writeTimeout time.Duration // A stopped reader must not hold writeMu forever.
 
 	writeMu sync.Mutex
 	nextID  atomic.Int64
@@ -92,62 +91,6 @@ type InitializeInfo struct {
 	CodexHome string `json:"codexHome"`
 }
 
-// applicationDirs lists where desktop apps are installed (a variable so tests
-// can point it elsewhere).
-var applicationDirs = func(home string) []string {
-	dirs := []string{"/Applications"}
-	if home != "" {
-		dirs = append(dirs, home+"/Applications")
-	}
-	return dirs
-}
-
-// bundledCLI is where a desktop app keeps its own copy of the CLI, under the
-// app's folder: the Codex desktop app, now shipped inside ChatGPT.app, carries
-// one and puts nothing on PATH.
-var bundledCLI = []string{"Contents/Resources/codex-cli/bin/codex", "Contents/Resources/codex"}
-
-// FindBinary locates the codex executable: PALADIN_CODEX_BIN, then PATH, then the
-// PATH of the user's own shell (where pnpm, nvm or Volta put it), then the places
-// GUI apps usually find it, then the CLI bundled inside an installed Codex or
-// ChatGPT desktop app.
-func FindBinary() (string, error) {
-	if bin := strings.TrimSpace(os.Getenv(BinEnv)); bin != "" {
-		path, err := exec.LookPath(bin)
-		if err != nil {
-			return "", fmt.Errorf("codex CLI unavailable (%s): %w", BinEnv, err)
-		}
-		return path, nil
-	}
-	if path, err := exec.LookPath("codex"); err == nil {
-		return path, nil
-	}
-	// The user's own shell knows where their install is (pnpm, nvm, Volta).
-	if path, ok := lookPathIn("codex", shellPATH()); ok {
-		return path, nil
-	}
-	home, _ := os.UserHomeDir()
-	candidates := []string{"/usr/local/bin/codex", "/opt/homebrew/bin/codex", "/usr/bin/codex"}
-	if home != "" {
-		candidates = append(candidates,
-			home+"/.local/bin/codex", home+"/.codex/bin/codex", home+"/.npm-global/bin/codex",
-			home+"/.bun/bin/codex", home+"/.volta/bin/codex")
-	}
-	for _, dir := range applicationDirs(home) {
-		for _, rel := range bundledCLI {
-			// Glob returns the matches sorted, so the choice is the same every time.
-			matches, _ := filepath.Glob(filepath.Join(dir, "*.app", rel))
-			candidates = append(candidates, matches...)
-		}
-	}
-	for _, c := range candidates {
-		if path, err := exec.LookPath(c); err == nil {
-			return path, nil
-		}
-	}
-	return "", errors.New("codex CLI not found: install the Codex app or the CLI (npm i -g @openai/codex) and run `codex login`")
-}
-
 // Start launches `codex app-server` and completes the initialize handshake.
 func Start(ctx context.Context, bin string) (*Client, error) {
 	cmd := exec.Command(bin, "app-server")
@@ -169,11 +112,9 @@ func Start(ctx context.Context, bin string) (*Client, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start codex: %w", err)
 	}
-	c := &Client{
-		cmd: cmd, stdin: stdin, stderr: stderr,
-		pending: map[int64]chan reply{}, subs: map[string]*Subscription{}, loaded: map[string]bool{}, models: map[string]string{},
-		done: make(chan struct{}),
-	}
+	c := newClient(cmd, stdin, stderr)
+	// The stdout reader ends on EOF or process/pipe closure. This waiter owns
+	// cmd.Wait; fail closes stdin and wakes every pending call and subscriber.
 	go c.read(stdout)
 	go func() {
 		err := cmd.Wait()
@@ -197,10 +138,19 @@ func Start(ctx context.Context, bin string) (*Client, error) {
 	return c, nil
 }
 
-// Done is closed when the process has exited.
+func newClient(cmd *exec.Cmd, stdin io.WriteCloser, stderr *tail) *Client {
+	return &Client{
+		cmd: cmd, stdin: stdin, stderr: stderr,
+		maxLineBytes: 64 << 20, writeTimeout: 20 * time.Second,
+		pending: map[int64]chan reply{}, subs: map[string]*Subscription{}, loaded: map[string]bool{}, models: map[string]string{},
+		done: make(chan struct{}),
+	}
+}
+
+// Done is closed when the client is retired. Process reaping may finish later.
 func (c *Client) Done() <-chan struct{} { return c.done }
 
-// Err is why the process exited, once Done is closed.
+// Err is why the client was retired, once Done is closed.
 func (c *Client) Err() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -235,19 +185,14 @@ func (c *Client) fail(err error) {
 	for _, s := range subs {
 		s.close()
 	}
+	// This also releases a writer blocked on a full pipe. There is no useful
+	// recovery from a close error after every caller has been told we retired.
 	_ = c.stdin.Close()
 }
 
-// maxLineBytes bounds one JSON line from the app-server (a full thread
-// history can carry images); a variable so tests can shrink it.
-var maxLineBytes = 64 << 20
-
-// writeTimeout bounds one write to the app-server's stdin.
-var writeTimeout = 20 * time.Second
-
 func (c *Client) read(r io.Reader) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, min(1<<20, maxLineBytes)), maxLineBytes)
+	sc.Buffer(make([]byte, 0, min(1<<20, c.maxLineBytes)), c.maxLineBytes)
 	defer func() {
 		// A read error (a line over the limit) leaves the process blocked on
 		// a full pipe: retire it so calls and subscriptions end.
@@ -385,8 +330,10 @@ func (c *Client) write(v any) error {
 // full pipe would otherwise hold writeMu, and every caller, forever.
 func (c *Client) writeLine(line []byte) error {
 	errc := make(chan error, 1)
+	// fail closes stdin on retirement, releasing this write; the buffered
+	// result lets the goroutine exit even if its caller already timed out.
 	go func() { _, err := c.stdin.Write(line); errc <- err }()
-	timer := time.NewTimer(writeTimeout)
+	timer := time.NewTimer(c.writeTimeout)
 	defer timer.Stop()
 	select {
 	case err := <-errc:
@@ -451,93 +398,6 @@ func (c *Client) Subscribe(threadID string) (*Subscription, error) {
 	})
 	c.subs[threadID] = s
 	return s, nil
-}
-
-// Subscription is an unbounded queue of one thread's messages, so a slow
-// consumer never blocks the process's stdout reader.
-type Subscription struct {
-	mu      sync.Mutex
-	queue   []Inbound
-	wake    chan struct{}
-	closed  bool
-	release func()
-}
-
-func newSubscription(release func()) *Subscription {
-	return &Subscription{wake: make(chan struct{}, 1), release: release}
-}
-
-func (s *Subscription) push(m Inbound) {
-	s.mu.Lock()
-	if !s.closed {
-		s.queue = append(s.queue, m)
-	}
-	s.mu.Unlock()
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
-}
-
-func (s *Subscription) close() {
-	s.mu.Lock()
-	s.closed = true
-	s.mu.Unlock()
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
-}
-
-// Close stops delivery and frees the thread for another subscriber.
-func (s *Subscription) Close() {
-	s.close()
-	if s.release != nil {
-		s.release()
-	}
-}
-
-// Peek returns the oldest message without removing it.
-func (s *Subscription) Peek() (m Inbound, ok, closed bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.queue) > 0 {
-		return s.queue[0], true, false
-	}
-	return Inbound{}, false, s.closed
-}
-
-// Pop drops the oldest message.
-func (s *Subscription) Pop() {
-	s.mu.Lock()
-	if len(s.queue) > 0 {
-		s.queue = s.queue[1:]
-	}
-	s.mu.Unlock()
-}
-
-// Done reports that the subscription ended and everything queued was read.
-func (s *Subscription) Done() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed && len(s.queue) == 0
-}
-
-// Wake is signalled whenever Next may have something to return.
-func (s *Subscription) Wake() <-chan struct{} { return s.wake }
-
-// Next pops the oldest message; ok is false when none is queued. Closed
-// reports that the subscription ended (the process died or Close ran) and
-// is drained.
-func (s *Subscription) Next() (m Inbound, ok, closed bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.queue) > 0 {
-		m = s.queue[0]
-		s.queue = s.queue[1:]
-		return m, true, false
-	}
-	return Inbound{}, false, s.closed
 }
 
 // tail keeps the last bytes written to it, for exit diagnostics.
