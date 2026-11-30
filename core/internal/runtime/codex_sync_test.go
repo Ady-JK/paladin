@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -302,6 +303,209 @@ func TestOpeningALinkedSessionSyncsInTheBackground(t *testing.T) {
 	saved, _ := sess.HistoryTurns()
 	if len(saved) != 2 {
 		t.Fatalf("the background sync did not store the later turn: %d turns", len(saved))
+	}
+}
+
+func TestOpenSessionRefreshCancelledBeforePersistence(t *testing.T) {
+	for _, barrier := range []string{"undo lock", "persistence gate"} {
+		for _, shutdown := range []bool{false, true} {
+			stop := "runtime cancellation"
+			if shutdown {
+				stop = "shutdown"
+			}
+			t.Run(barrier+"/"+stop, func(t *testing.T) {
+				rt, events, logPath := codexRuntime(t, "chat")
+				id, cwd := openCodex(t, rt)
+				if err := rt.transcripts.UpdateMeta(cwd, id, func(meta *transcript.Meta) error {
+					meta.Harness.ThreadID = "th-old"
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				history := filepath.Join(t.TempDir(), "history.json")
+				t.Setenv("PALADIN_FAKE_CODEX_HISTORY", history)
+				writeCodexHistory(t, history, []any{externalCodexTurn("tu-ext", "External answer")})
+
+				// Hold a real persistence lock, then observe the worker's undo
+				// reference as a barrier after both remote history reads finish.
+				var unlock func()
+				wantRefs := 1
+				if barrier == "undo lock" {
+					unlock = sync.OnceFunc(rt.undo.lock(id))
+					wantRefs++ // One owner in this test, one waiting refresh.
+				} else {
+					gate := rt.hub.sessionGate(id)
+					gate.Lock()
+					unlock = sync.OnceFunc(gate.Unlock)
+				}
+				defer unlock()
+				if _, err := rt.OpenSession(id, cwd); err != nil {
+					t.Fatal(err)
+				}
+				rt.openSyncs.mu.Lock()
+				done := rt.openSyncs.pending[id]
+				rt.openSyncs.mu.Unlock()
+				t.Cleanup(func() {
+					rt.sideCancel()
+					unlock()
+					if done != nil {
+						select {
+						case <-done:
+						case <-time.After(5 * time.Second):
+							t.Error("background refresh did not finish during cleanup")
+						}
+					}
+				})
+				if done == nil {
+					t.Fatal("opening a linked session did not register its refresh")
+				}
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					rt.undo.mu.Lock()
+					entry := rt.undo.held[id]
+					waiting := entry != nil && entry.refs == wantRefs
+					rt.undo.mu.Unlock()
+					if waiting {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("history refresh never reached its persistence lock")
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if shutdown {
+					rt.ShutdownTurns(time.Second)
+				} else {
+					rt.sideCancel()
+				}
+				unlock()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("refresh did not finish after releasing its persistence lock")
+				}
+				sess, err := rt.transcripts.Load(cwd, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				turns, err := sess.HistoryTurns()
+				if err != nil || len(turns) != 0 {
+					t.Errorf("cancelled refresh persisted history after unlocking: %+v, %v", turns, err)
+				}
+				if _, err := os.Stat(filepath.Join(sess.Dir, codexSyncFile)); !os.IsNotExist(err) {
+					t.Errorf("cancelled refresh wrote a checkpoint: %v", err)
+				}
+				if !rt.hub.events.flush(time.Second) {
+					t.Fatal("refresh events did not finish delivery")
+				}
+				for _, event := range events.all() {
+					if event.Event == "session/refresh" && event.SessionID == id {
+						t.Error("cancelled refresh published a history change")
+					}
+				}
+				if strings.Contains(fakeLog(t, logPath), "turn/start") {
+					t.Error("reading history started a model turn")
+				}
+			})
+		}
+	}
+}
+
+func TestOpenSessionRefreshLifetime(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		name := "runtime cancellation"
+		if shutdown {
+			name = "shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			rt, events, logPath := codexRuntime(t, "history-stall")
+			id, cwd := openCodex(t, rt)
+			if err := rt.transcripts.UpdateMeta(cwd, id, func(meta *transcript.Meta) error {
+				meta.Harness.ThreadID = "th-old"
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rt.OpenSession(id, cwd); err != nil {
+				t.Fatal(err)
+			}
+			rt.openSyncs.mu.Lock()
+			done := rt.openSyncs.pending[id]
+			rt.openSyncs.mu.Unlock()
+			// Join the captured worker before this test's workspace is removed,
+			// including when an assertion below fails.
+			t.Cleanup(func() {
+				rt.ShutdownTurns(time.Second)
+				if done != nil {
+					select {
+					case <-done:
+					case <-time.After(5 * time.Second):
+						t.Error("background refresh did not finish during cleanup")
+					}
+				}
+			})
+			if done == nil {
+				t.Fatal("opening a linked session did not register its refresh")
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for !strings.Contains(fakeLog(t, logPath), "history reply withheld") {
+				if time.Now().After(deadline) {
+					t.Fatal("background refresh never reached the blocked history request")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			client := rt.codex.Live()
+			if client == nil {
+				t.Fatal("the fake client is not live while its history reply is withheld")
+			}
+			select {
+			case <-done:
+				t.Fatal("the blocked refresh finished before runtime cancellation")
+			default:
+			}
+			if shutdown {
+				rt.ShutdownTurns(time.Second)
+			} else {
+				rt.sideCancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("runtime cancellation did not release the background history refresh")
+			}
+			select {
+			case <-client.Done():
+				if !shutdown {
+					t.Fatal("cancelling a metadata read retired the shared client")
+				}
+			default:
+				if shutdown {
+					t.Fatal("shutdown did not retire the shared client")
+				}
+			}
+			if rt.sideCtx.Err() == nil {
+				t.Fatal("the runtime context was not cancelled")
+			}
+			sess, err := rt.transcripts.Load(cwd, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			turns, err := sess.HistoryTurns()
+			if err != nil || len(turns) != 0 {
+				t.Fatalf("a cancelled refresh changed local history: %+v, %v", turns, err)
+			}
+			if _, err := os.Stat(filepath.Join(sess.Dir, codexSyncFile)); !os.IsNotExist(err) {
+				t.Fatalf("a cancelled refresh wrote a checkpoint: %v", err)
+			}
+			for _, event := range events.all() {
+				if event.Event == "session/refresh" && event.SessionID == id {
+					t.Fatal("a cancelled refresh published a history change")
+				}
+			}
+			if strings.Contains(fakeLog(t, logPath), "turn/start") {
+				t.Fatal("reading history started a model turn")
+			}
+		})
 	}
 }
 

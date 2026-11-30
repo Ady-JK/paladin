@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -15,10 +16,12 @@ import (
 // answers the app-server protocol on stdio instead of running tests.
 
 const (
-	fakeCodexEnv      = "PALADIN_FAKE_CODEX"
-	fakeCodexLogEnv   = "PALADIN_FAKE_CODEX_LOG"
-	fakeCodexScenario = "PALADIN_FAKE_CODEX_SCENARIO"
-	fakeCodexManaged  = "PALADIN_FAKE_CODEX_MANAGED"
+	fakeCodexEnv        = "PALADIN_FAKE_CODEX"
+	fakeCodexLogEnv     = "PALADIN_FAKE_CODEX_LOG"
+	fakeCodexScenario   = "PALADIN_FAKE_CODEX_SCENARIO"
+	fakeCodexManaged    = "PALADIN_FAKE_CODEX_MANAGED"
+	fakeCodexHoldMethod = "PALADIN_FAKE_CODEX_HOLD_METHOD"
+	fakeCodexReplyGate  = "PALADIN_FAKE_CODEX_REPLY_GATE"
 )
 
 func TestMain(m *testing.M) {
@@ -31,8 +34,12 @@ func TestMain(m *testing.M) {
 
 func runFakeCodex() {
 	out := bufio.NewWriter(os.Stdout)
+	var writeMu sync.Mutex
 	write := func(v any) {
 		data, _ := json.Marshal(v)
+		// RPC replies and background turn events share one JSONL stream.
+		writeMu.Lock()
+		defer writeMu.Unlock()
 		out.Write(append(data, '\n'))
 		out.Flush()
 	}
@@ -251,6 +258,19 @@ func runFakeCodex() {
 			continue
 		}
 		reply := func(result any) { write(map[string]any{"id": m.ID, "result": result}) }
+		if scenario == "metadata-stall" && m.Method == os.Getenv(fakeCodexHoldMethod) {
+			logf(m.Method + " reply withheld")
+			deadline := time.Now().Add(20 * time.Second)
+			for {
+				if _, err := os.Stat(os.Getenv(fakeCodexReplyGate)); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
 		switch m.Method {
 		case "initialize":
 			reply(map[string]any{"userAgent": "fake/1.0", "codexHome": "/tmp"})
@@ -364,6 +384,11 @@ func runFakeCodex() {
 			}
 			reply(map[string]any{"data": all[start:end], "nextCursor": next})
 		case "thread/turns/list":
+			logf("thread/turns/list thread=" + str(m.Params["threadId"]) + " direction=" + str(m.Params["sortDirection"]) + " limit=" + fmt.Sprint(m.Params["limit"]))
+			if scenario == "history-stall" {
+				logf("history reply withheld")
+				continue
+			}
 			turns := fakeThreadTurns(str(m.Params["threadId"]))
 			if path := os.Getenv("PALADIN_FAKE_CODEX_HISTORY"); path != "" {
 				data, _ := os.ReadFile(path)
@@ -475,10 +500,8 @@ func codexRuntime(t *testing.T, scenario string) (*AgentRuntime, *eventLog, stri
 	// Discovery paces itself so scans yield to foreground turns; a test
 	// that reads many pages would otherwise sleep the sum of every
 	// pause (13s for the 53-thread discovery test).
-	oldPace := discoveryPace
-	discoveryPace = 0
-	t.Cleanup(func() { discoveryPace = oldPace })
 	rt, _ := testRuntime(t)
+	rt.codexDiscovery.pace = 0
 	log := newEventLog()
 	rt.SetTurnSink(log.sink)
 	t.Cleanup(func() { rt.ShutdownTurns(3 * time.Second) })

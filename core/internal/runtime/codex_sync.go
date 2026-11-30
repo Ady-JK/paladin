@@ -52,22 +52,6 @@ func codexTurnFingerprint(raw codex.Raw) [32]byte {
 	return sha256.Sum256(encoded)
 }
 
-// SyncSession refreshes a linked agent's conversation. A running Paladin turn
-// owns its transcript and is left to its live event stream.
-func (r *AgentRuntime) SyncSession(sessionID, cwd string) (bool, error) {
-	if r.hub.Running(sessionID) {
-		return false, nil
-	}
-	sess, err := r.transcripts.Load(cwd, sessionID)
-	if err != nil {
-		return false, err
-	}
-	if sess.Meta.Harness != nil && sess.Meta.Harness.Name == HarnessClaude {
-		return r.syncClaudeSession(sessionID, cwd)
-	}
-	return r.syncCodexSession(sessionID, cwd, false)
-}
-
 func (r *AgentRuntime) syncCodexSession(sessionID, cwd string, ownTurn bool) (bool, error) {
 	sess, err := r.transcripts.Load(cwd, sessionID)
 	if err != nil {
@@ -122,6 +106,10 @@ func (r *AgentRuntime) syncCodexSession(sessionID, cwd string, ownTurn bool) (bo
 	changed := false
 	defer r.undo.lock(sessionID)()
 	err = r.hub.Gated(sessionID, func() error {
+		// Shutdown can happen after the read, while waiting for either lock.
+		if err := r.sideCtx.Err(); err != nil {
+			return err
+		}
 		if !ownTurn && r.hub.Running(sessionID) {
 			return nil
 		}

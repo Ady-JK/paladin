@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"sync"
+	"time"
 
 	"github.com/Ady-JK/paladin/core/internal/agent"
 	"github.com/Ady-JK/paladin/core/internal/codex"
@@ -42,6 +44,7 @@ type codexThread struct {
 	adopting bool // an adopting turn is queued and has not started reading
 	adoptGen int  // counts adoptions, so a late finish cannot clear a newer one
 	kick     chan struct{}
+	watched  chan struct{} // closed when watch returns; nil for a thread with no watcher
 }
 
 // codexThreadFor returns the session's live thread, starting or resuming it on
@@ -96,11 +99,14 @@ func (r *AgentRuntime) codexThreadFor(ctx context.Context, sess *transcript.Sess
 	if err != nil {
 		return nil, false, err
 	}
-	th = &codexThread{r: r, sessionID: id, storeCwd: sess.Meta.Cwd, cwd: workspace, threadID: threadID, client: client, sub: sub, model: client.ThreadModel(threadID), kick: make(chan struct{}, 1)}
+	th = &codexThread{r: r, sessionID: id, storeCwd: sess.Meta.Cwd, cwd: workspace, threadID: threadID, client: client, sub: sub, model: client.ThreadModel(threadID), kick: make(chan struct{}, 1), watched: make(chan struct{})}
 	r.codexMu.Lock()
 	r.codexThreads[id] = th
 	r.codexMu.Unlock()
-	go th.watch()
+	go func() {
+		defer close(th.watched)
+		th.watch()
+	}()
 	return th, fresh, nil
 }
 
@@ -249,14 +255,31 @@ func (th *codexThread) adoptTurn() error {
 	return nil
 }
 
-// codexThreadsClose ends every thread's subscription (shutdown).
-func (r *AgentRuntime) codexThreadsClose() {
+// codexThreadsClose ends every thread's subscription (shutdown) and returns the
+// threads it closed, so the caller can wait for their watchers once the Codex
+// clients are closed too: a watcher that has work queued only stops then.
+func (r *AgentRuntime) codexThreadsClose() []*codexThread {
 	r.codexMu.Lock()
 	threads := r.codexThreads
 	r.codexThreads = map[string]*codexThread{}
 	r.codexMu.Unlock()
+	closed := make([]*codexThread, 0, len(threads))
 	for _, th := range threads {
 		th.sub.Close()
+		closed = append(closed, th)
+	}
+	return closed
+}
+
+// awaitCodexWatchers waits for each closed thread's watcher, at most
+// claudeWatcherGrace in all, so a status sink that cannot drain cannot hold up
+// host exit.
+func awaitCodexWatchers(threads []*codexThread) {
+	deadline := time.Now().Add(claudeWatcherGrace)
+	for _, th := range threads {
+		if !awaitClosed(th.watched, time.Until(deadline)) {
+			fmt.Fprintf(os.Stderr, "codex thread %s: its watcher was still running after %s\n", th.sessionID, claudeWatcherGrace)
+		}
 	}
 }
 

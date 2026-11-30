@@ -1,16 +1,12 @@
 package runtime
 
 import (
-	"context"
-	"errors"
-	"fmt"
 	"strings"
 	"sync"
 
 	"github.com/Ady-JK/paladin/core/internal/agent"
 	"github.com/Ady-JK/paladin/core/internal/codex"
 	"github.com/Ady-JK/paladin/core/internal/harness"
-	"github.com/Ady-JK/paladin/core/internal/harness/claudeadapter"
 	"github.com/Ady-JK/paladin/core/internal/harness/codexadapter"
 	"github.com/Ady-JK/paladin/core/internal/session"
 	"github.com/Ady-JK/paladin/core/internal/transcript"
@@ -19,12 +15,6 @@ import (
 // The translation from Codex's items to Paladin's cards lives in the codexadapter
 // package; this file is the runtime's side of it: turning a card into a live
 // event and a transcript row, and following what outlives a turn.
-
-// adapters are the harness adapters by the name a session stores.
-var adapters = map[string]harness.Adapter{codexadapter.Name: codexadapter.New(), claudeadapter.Name: claudeadapter.New()}
-
-// adapterFor returns the adapter of a session's harness, nil for a Paladin session.
-func adapterFor(name string) harness.Adapter { return adapters[name] }
 
 // toolFor maps a Codex item onto a Paladin tool card.
 func (c *codexRun) toolFor(item codex.Raw) *codexTool {
@@ -213,132 +203,3 @@ func (r *AgentRuntime) patchToolRow(sessionID, cwd, callID, result string, faile
 }
 
 func mustJSON(v any) string { return codexadapter.JSON(v) }
-
-// AnswerQuestion sends the user's answers to a question an agent asked without
-// stopping its work. The adapter writes the reply in the form its agent reads; a
-// turn that is running takes it in at once, and otherwise it begins a turn.
-func (r *AgentRuntime) AnswerQuestion(req agent.Request, callID string, answers []harness.Answer) (TurnInfo, error) {
-	if strings.TrimSpace(req.SessionID) == "" || strings.TrimSpace(callID) == "" {
-		return TurnInfo{}, errors.New("session id and question id are required")
-	}
-	if len(answers) == 0 {
-		return TurnInfo{}, errors.New("answer at least one question")
-	}
-	sess, err := r.transcripts.Load(req.Cwd, req.SessionID)
-	if err != nil {
-		return TurnInfo{}, err
-	}
-	if sess.Meta.Harness == nil {
-		return TurnInfo{}, errors.New("this session's agent has no questions to answer")
-	}
-	ad := adapterFor(sess.Meta.Harness.Name)
-	if ad == nil {
-		return TurnInfo{}, fmt.Errorf("unknown harness %q", sess.Meta.Harness.Name)
-	}
-	message, display := ad.QuestionReply(callID, nil, answers)
-	if r.hub.Running(req.SessionID) {
-		if info, err := r.hub.Steer(req.SessionID, message, display); err == nil {
-			return info, nil
-		}
-		// The turn ended between the check and the send: it starts a turn below.
-	}
-	req.Message = message
-	info, _, err := r.SubmitTurn(req, SubmitOpts{Display: display})
-	return info, err
-}
-
-// annotateHarness settles, for a harness session, what its stored cards could not
-// know when they were written (see harness.Adapter.Annotate).
-func annotateHarness(meta transcript.Meta, msgs []transcript.Message) []transcript.Message {
-	if meta.Harness == nil {
-		return msgs
-	}
-	if ad := adapterFor(meta.Harness.Name); ad != nil {
-		return ad.Annotate(msgs)
-	}
-	return msgs
-}
-
-// checkCodexRepair looks over a Codex session the first time this process shows
-// it, in the background, for commands whose outcome its transcript never got.
-func (r *AgentRuntime) checkCodexRepair(sess transcript.Session) {
-	h := sess.Meta.Harness
-	if h == nil || h.Name != HarnessCodex || h.ThreadID == "" {
-		return
-	}
-	if _, seen := r.codexRepaired.LoadOrStore(sess.Meta.SessionID, true); seen {
-		return
-	}
-	go r.repairCodexSession(sess.Meta.Cwd, sess.Meta.SessionID, h.ThreadID)
-}
-
-// repairCodexSession settles shell cards that never learned how their command ended:
-// ones left running when their turn ended, and ones an older Paladin closed as unknown
-// or interrupted. Codex keeps the real record, so the card gets the real outcome.
-// A running command that Codex cannot vouch for, and that no live thread follows
-// any more, reads unknown: Paladin lost track of it, and "running" would be a claim.
-func (r *AgentRuntime) repairCodexSession(cwd, sessionID, threadID string) {
-	sess, err := r.transcripts.Load(cwd, sessionID)
-	if err != nil {
-		return
-	}
-	msgs, err := sess.RepairCandidates()
-	if err != nil {
-		return
-	}
-	candidates := map[string]string{} // call id -> stored result
-	for _, m := range msgs {
-		if m.Role == transcript.RoleTool && m.Name != nil && *m.Name == "shell" && m.ToolCallID != nil && codexadapter.Unresolved(m.Content) {
-			candidates[*m.ToolCallID] = m.Content
-		}
-	}
-	r.codexMu.Lock()
-	live := r.codexThreads[sessionID]
-	r.codexMu.Unlock()
-	if live != nil {
-		live.bg.mu.Lock()
-		for id := range live.bg.cmds {
-			delete(candidates, id) // it will settle itself
-		}
-		live.bg.mu.Unlock()
-	}
-	if len(candidates) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), codexStartTimeout)
-	defer cancel()
-	client, err := r.codex.Client(ctx)
-	if err != nil {
-		return
-	}
-	turns, err := client.ThreadTurns(ctx, threadID)
-	if err != nil {
-		return
-	}
-	items := map[string]codex.Raw{}
-	for _, turn := range turns {
-		for _, it := range turn.List("items") {
-			if it.Str("type") == "commandExecution" {
-				items[it.Str("id")] = it
-			}
-		}
-	}
-	changed := 0
-	for id, stored := range candidates {
-		var result string
-		var failed bool
-		if it, ok := items[id]; ok && codexadapter.Settled(it) {
-			result, failed = codexadapter.Outcome(it, "")
-		} else if strings.Contains(stored, `"running"`) {
-			result = codexadapter.UnknownResult(stored)
-		} else {
-			continue
-		}
-		if n, err := r.patchToolRow(sessionID, cwd, id, result, failed); err == nil {
-			changed += n
-		}
-	}
-	if changed > 0 {
-		r.hub.PublishSession(sessionID, "session/refresh")
-	}
-}

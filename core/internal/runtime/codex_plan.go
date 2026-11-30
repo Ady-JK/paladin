@@ -131,8 +131,9 @@ func (c *codexRun) ask(callID string, asks []tools.AskQuestion) ([]tools.AskAnsw
 	args, _ := json.Marshal(map[string]any{"questions": asks})
 	t := &codexTool{id: callID, name: "ask", args: string(args)}
 	c.tools[callID] = t
-	c.send(agent.ChatChunk{Tool: &agent.ToolActivity{ID: callID, Name: "ask", Arguments: t.args, Status: session.ToolRunning}})
-	result, err := c.r.ask.Call(args, &tools.ToolCtx{SessionID: c.sessionID, CallID: callID, Cancel: c.ctx})
+	result, err := c.r.ask.CallReady(args, &tools.ToolCtx{SessionID: c.sessionID, CallID: callID, Cancel: c.ctx}, func() {
+		c.send(agent.ChatChunk{Tool: &agent.ToolActivity{ID: callID, Name: "ask", Arguments: t.args, Status: session.ToolRunning}})
+	})
 	if err != nil {
 		c.finishTool(t, mustJSON(map[string]any{"error": err.Error()}), true)
 		return nil, err

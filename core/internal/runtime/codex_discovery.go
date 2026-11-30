@@ -18,6 +18,9 @@ import (
 )
 
 type codexDiscovery struct {
+	// pace scales this runtime's pauses so tests can accelerate a scan
+	// without changing another runtime. Set before discovery starts.
+	pace        time.Duration
 	once        sync.Once
 	wg          sync.WaitGroup
 	lifecycleMu sync.Mutex
@@ -44,7 +47,7 @@ func (r *AgentRuntime) StartCodexDiscovery() {
 		r.codexDiscovery.wg.Add(1)
 		go func() {
 			defer r.codexDiscovery.wg.Done()
-			for delay := time.Second; discoveryWait(r.sideCtx, delay); delay = time.Minute {
+			for delay := time.Second; r.codexDiscovery.wait(r.sideCtx, delay); delay = time.Minute {
 				if err := r.discoverCodexSessions(r.sideCtx); err != nil && r.sideCtx.Err() == nil {
 					log.Printf("codex: background discovery: %v", err)
 				}
@@ -53,13 +56,8 @@ func (r *AgentRuntime) StartCodexDiscovery() {
 	})
 }
 
-// discoveryPace scales discovery's pauses. Production paces so a scan
-// yields to foreground turns; tests with many pages shorten it so the
-// suite does not sleep the sum of every session's pause.
-var discoveryPace = time.Duration(1)
-
-func discoveryWait(ctx context.Context, delay time.Duration) bool {
-	t := time.NewTimer(delay * discoveryPace)
+func (d *codexDiscovery) wait(ctx context.Context, delay time.Duration) bool {
+	t := time.NewTimer(delay * d.pace)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
@@ -68,9 +66,6 @@ func discoveryWait(ctx context.Context, delay time.Duration) bool {
 		return true
 	}
 }
-
-// onDiscoverySync is set by tests to observe which sessions a scan syncs.
-var onDiscoverySync func(sessionID string)
 
 func (r *AgentRuntime) discoverCodexSessions(ctx context.Context) error {
 	// Codex is optional. Recheck on each background scan so installing it
@@ -105,7 +100,7 @@ func (r *AgentRuntime) discoverCodexSessions(ctx context.Context) error {
 			if thread.ID == "" || thread.Source == "other" {
 				continue
 			}
-			if !discoveryWait(ctx, 25*time.Millisecond) {
+			if !r.codexDiscovery.wait(ctx, 25*time.Millisecond) {
 				return ctx.Err()
 			}
 			sess, created, err := r.ensureCodexSessionIn(idx, thread, thread.Cwd, false)
@@ -137,16 +132,13 @@ func (r *AgentRuntime) discoverCodexSessions(ctx context.Context) error {
 		if last, ok := r.codexDiscovery.synced.Load(meta.SessionID); ok && p.updated != 0 && last.(int64) == p.updated {
 			continue
 		}
-		if !discoveryWait(ctx, 100*time.Millisecond) {
+		if !r.codexDiscovery.wait(ctx, 100*time.Millisecond) {
 			return ctx.Err()
 		}
 		for len(r.hub.List()) > 0 {
-			if !discoveryWait(ctx, time.Second) {
+			if !r.codexDiscovery.wait(ctx, time.Second) {
 				return ctx.Err()
 			}
-		}
-		if onDiscoverySync != nil {
-			onDiscoverySync(meta.SessionID)
 		}
 		if changed, err := r.SyncSession(meta.SessionID, meta.Cwd); err != nil {
 			if ctx.Err() != nil {

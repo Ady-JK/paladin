@@ -178,10 +178,28 @@ func TestCodexDiscoveryStopsCleanlyAtShutdown(t *testing.T) {
 	}
 }
 
+func TestCodexDiscoveryPacingIsRuntimeOwned(t *testing.T) {
+	fast, _, _ := codexRuntime(t, "chat")
+	normal, _ := testRuntime(t)
+	t.Cleanup(func() { normal.ShutdownTurns(time.Second) })
+	fastCtx, cancelFast := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelFast()
+	if !fast.codexDiscovery.wait(fastCtx, time.Hour) {
+		t.Fatal("the fake runtime did not use its shortened discovery pauses")
+	}
+	// Creating a fast test runtime must not shorten another runtime's
+	// production delay. Its caller's cancellation still interrupts that delay.
+	normalCtx, cancelNormal := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelNormal()
+	if normal.codexDiscovery.wait(normalCtx, time.Hour) {
+		t.Fatal("another runtime inherited the fake runtime's discovery pacing")
+	}
+}
+
 // A background scan syncs a thread's history only when Codex says it changed:
 // an idle thread costs nothing on later scans.
 func TestCodexDiscoverySyncsOnlyThreadsThatChanged(t *testing.T) {
-	rt, _, _ := codexRuntime(t, "chat")
+	rt, _, fake := codexRuntime(t, "chat")
 	cwd := t.TempDir()
 	t.Setenv("PALADIN_FAKE_CODEX_CWD", cwd)
 	threads := filepath.Join(t.TempDir(), "threads.json")
@@ -193,25 +211,25 @@ func TestCodexDiscoverySyncsOnlyThreadsThatChanged(t *testing.T) {
 	}
 	t.Setenv("PALADIN_FAKE_CODEX_THREADS", threads)
 	write(100)
-	var synced []string
-	onDiscoverySync = func(id string) { synced = append(synced, id) }
-	t.Cleanup(func() { onDiscoverySync = nil })
+	probes := func() int {
+		return strings.Count(fakeLog(t, fake), "thread/turns/list thread=th-old direction=desc limit=1")
+	}
 	scan := func() {
 		if err := rt.discoverCodexSessions(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
 	scan()
-	if len(synced) != 1 {
-		t.Fatalf("the first scan synced %d threads", len(synced))
+	if got := probes(); got != 1 {
+		t.Fatalf("the first scan probed history %d times", got)
 	}
 	scan()
-	if len(synced) != 1 {
-		t.Fatal("an unchanged thread was synced again")
+	if got := probes(); got != 1 {
+		t.Fatalf("an unchanged thread was probed again: %d requests", got)
 	}
 	write(200)
 	scan()
-	if len(synced) != 2 {
-		t.Fatal("a thread Codex updated was not synced")
+	if got := probes(); got != 2 {
+		t.Fatalf("a thread Codex updated was not probed: %d requests", got)
 	}
 }

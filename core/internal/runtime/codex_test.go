@@ -411,6 +411,25 @@ func TestCodexCompactRunsCodexsOwnCompaction(t *testing.T) {
 	}
 }
 
+func TestCodexGoalCanBeFirstMessage(t *testing.T) {
+	rt, log, fake := codexRuntime(t, "chat")
+	id, cwd := openCodex(t, rt)
+	if r := codexReply(t, rt, id, cwd, "/goal ship the thing").Reply; !strings.Contains(r, "Goal set") || !strings.Contains(r, "ship the thing") {
+		t.Fatalf("set first goal: %q", r)
+	}
+	log.waitFor(t, "the first goal's own turn", func(evs []TurnEvent) bool {
+		for _, e := range evs {
+			if e.Event == "turn/done" && e.Turn.Reply == "Working on the goal." {
+				return true
+			}
+		}
+		return false
+	})
+	if !strings.Contains(fakeLog(t, fake), "goal/set objective=ship the thing status=active") {
+		t.Fatalf("goal was not set: %s", fakeLog(t, fake))
+	}
+}
+
 func TestCodexGoalCommandsAndGoalTurns(t *testing.T) {
 	rt, log, fake := codexRuntime(t, "chat")
 	id, cwd := openCodex(t, rt)
@@ -610,7 +629,7 @@ func TestImportedUnfinishedCodexCommandDoesNotClaimFailure(t *testing.T) {
 
 func TestCodexCompletedTurnDoesNotInventCommandFailure(t *testing.T) {
 	tx := make(chan agent.ChatChunk, 4)
-	run := &codexRun{tx: tx, status: "completed", tools: map[string]*codexTool{"cmd": {id: "cmd", name: "shell"}}}
+	run := &codexRun{emit: func(chunk agent.ChatChunk) { tx <- chunk }, status: "completed", tools: map[string]*codexTool{"cmd": {id: "cmd", name: "shell"}}}
 	run.closeOpenTools()
 	if len(run.records) != 2 || run.records[1].IsError || !strings.Contains(run.records[1].Content, `"status":"unknown"`) {
 		t.Fatalf("unfinished command status: %+v", run.records)
@@ -1283,6 +1302,11 @@ func TestCodexWarningsAndReroutesShowAsNotices(t *testing.T) {
 func TestCodexConfigWarningsShowOnTheFirstTurnOnly(t *testing.T) {
 	t.Setenv("PALADIN_FAKE_CODEX_CONFIGWARN", "1")
 	rt, log, _ := codexRuntime(t, "chat")
+	// The metadata reply follows both initialize notices on the JSONL reader.
+	// Start the turn after their arrival, not merely after the initialize reply.
+	if status := rt.CodexStatus(true); status.Error != "" {
+		t.Fatalf("Codex metadata barrier: %+v", status)
+	}
 	id, cwd := openCodex(t, rt)
 	<-submitCodex(t, rt, id, cwd, "first")
 	got := notices(log.all())
@@ -1317,5 +1341,23 @@ func TestCodexSubagentCallsShowThePromptAndTheOutcome(t *testing.T) {
 	}
 	if !strings.Contains(card.Result, "found 2 bugs") || !strings.Contains(card.Result, `"completed"`) {
 		t.Fatalf("the result should carry what the agent reported: %s", card.Result)
+	}
+}
+
+func TestShutdownWaitsForCodexThreadWatchers(t *testing.T) {
+	rt, _, _ := codexRuntime(t, "chat")
+	id, cwd := openCodex(t, rt)
+	if final := awaitTurn(t, submitCodex(t, rt, id, cwd, "list files")); final.Error != "" {
+		t.Fatal(final.Error)
+	}
+	th := rt.codexThread(id)
+	if th == nil || th.watched == nil {
+		t.Fatalf("thread %+v has no watcher to wait for", th)
+	}
+	rt.ShutdownTurns(3 * time.Second)
+	select {
+	case <-th.watched:
+	default:
+		t.Fatal("ShutdownTurns returned while the Codex thread's watcher was still running")
 	}
 }

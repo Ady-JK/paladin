@@ -22,7 +22,7 @@ type CodexSkillView struct {
 // CodexSkills lists the enabled skills Codex has for cwd, for the composer's
 // $ menu.
 func (r *AgentRuntime) CodexSkills(cwd string) ([]CodexSkillView, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), codexSkillsTimeout)
+	ctx, cancel := context.WithTimeout(r.sideCtx, codexSkillsTimeout)
 	defer cancel()
 	client, err := r.codex.Client(ctx)
 	if err != nil {

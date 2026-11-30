@@ -69,7 +69,7 @@ type CodexThreadPage struct {
 // CodexThreads lists the threads Codex has saved, most recent first, marking
 // the ones a Paladin session already holds.
 func (r *AgentRuntime) CodexThreads(q CodexThreadQuery) (CodexThreadPage, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), codexImportTimeout)
+	ctx, cancel := context.WithTimeout(r.sideCtx, codexImportTimeout)
 	defer cancel()
 	client, err := r.codex.Client(ctx)
 	if err != nil {
@@ -161,14 +161,8 @@ func shortenTitle(s string) string {
 // codexTurnMessages turns one stored Codex turn into the transcript rows its
 // live run would have written, by replaying its items through the same code.
 func codexTurnMessages(turn codex.Raw) []transcript.Message {
-	tx := make(chan agent.ChatChunk, 256)
-	drained := make(chan struct{})
-	go func() {
-		for range tx {
-		}
-		close(drained)
-	}()
-	run := &codexRun{tx: tx, planRow: -1, status: turn.Str("status"), streamed: map[string]int{}, summary: map[string]int64{},
+	// Replay needs the persisted rows, while live UI chunks have no consumer.
+	run := &codexRun{emit: func(agent.ChatChunk) {}, planRow: -1, status: turn.Str("status"), streamed: map[string]int{}, summary: map[string]int64{},
 		tools: map[string]*codexTool{}, approvals: map[string]int{}}
 	for _, item := range turn.List("items") {
 		switch item.Str("type") {
@@ -202,8 +196,6 @@ func codexTurnMessages(turn codex.Raw) []transcript.Message {
 	}
 	run.closeOpenTools()
 	run.flushText(nil)
-	close(tx)
-	<-drained
 	return run.records
 }
 
