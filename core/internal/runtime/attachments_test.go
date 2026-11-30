@@ -202,3 +202,34 @@ func TestSessionAttachmentCopiesAndRestrictsImage(t *testing.T) {
 		t.Fatal("oversized upload accepted")
 	}
 }
+
+// A tagged path may be anywhere (a screenshot on the desktop), so the only
+// guard is that the bytes really are an image: anything else is not copied.
+func TestSaveTaggedImageCopiesOnlyRealImages(t *testing.T) {
+	rt, dir := testRuntime(t)
+	if err := rt.store.Keys.Set("litellm", "test-key"); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := rt.OpenSession("", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(secret, []byte("not an image: password=hunter2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ref, err := rt.SaveTaggedImage(sess.SessionID, dir, secret)
+	if err != nil || ref != nil {
+		t.Fatalf("a text file produced %+v, %v; want no attachment and no error", ref, err)
+	}
+	saved, err := rt.transcripts.Load(dir, sess.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(saved.Dir, "attachments")); err == nil && len(entries) != 0 {
+		t.Fatalf("a non-image was copied into the session: %v", entries)
+	}
+	if _, err := rt.SaveTaggedImage(sess.SessionID, dir, "relative/shot.png"); err == nil {
+		t.Fatal("a relative path was accepted")
+	}
+}

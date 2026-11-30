@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -74,17 +75,80 @@ func TestStaleCacheServesTheOldValueWhileRefreshing(t *testing.T) {
 }
 
 func TestStaleCacheDropsAValueWhenARefreshFails(t *testing.T) {
-	var c staleCache[int]
-	_, _ = c.get(time.Millisecond, func() (int, error) { return 1, nil })
-	time.Sleep(5 * time.Millisecond)
-	failed := make(chan struct{})
-	_, _ = c.get(time.Millisecond, func() (int, error) { defer close(failed); return 0, errors.New("signed out") })
-	<-failed
-	time.Sleep(20 * time.Millisecond)
-	_, err := c.get(time.Hour, func() (int, error) { return 0, errors.New("signed out") })
-	if err == nil {
-		t.Fatal("a failed refresh must not keep serving the old value")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var c staleCache[int]
+		if v, err := c.get(time.Minute, func() (int, error) { return 1, nil }); err != nil || v != 1 {
+			t.Fatalf("initial value = %d, %v", v, err)
+		}
+		time.Sleep(time.Minute)
+		failure := errors.New("signed out")
+		load := func() (int, error) { return 0, failure }
+		if v, err := c.get(time.Minute, load); err != nil || v != 1 {
+			t.Fatalf("stale value = %d, %v", v, err)
+		}
+		// Wait for the refresh itself, including its cache update, rather
+		// than only for its loader callback to return.
+		synctest.Wait()
+		if _, err := c.get(time.Hour, load); !errors.Is(err, failure) {
+			t.Fatalf("a failed refresh kept serving the old value: %v", err)
+		}
+	})
+}
+
+func TestStaleCacheExpiryCoalescesRefreshes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c staleCache[int]
+		const ttl = time.Minute
+		if v, err := c.get(ttl, func() (int, error) { return 1, nil }); err != nil || v != 1 {
+			t.Fatalf("initial value = %d, %v", v, err)
+		}
+		time.Sleep(ttl - time.Nanosecond)
+		var loads atomic.Int32
+		load := func() (int, error) { loads.Add(1); return 99, nil }
+		if v, err := c.get(ttl, load); err != nil || v != 1 || loads.Load() != 0 {
+			t.Fatalf("fresh value reloaded: %d, %v; loads=%d", v, err, loads.Load())
+		}
+		time.Sleep(time.Nanosecond)
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		load = func() (int, error) {
+			loads.Add(1)
+			<-release
+			return 2, nil
+		}
+		type result struct {
+			value int
+			err   error
+		}
+		const readers = 8
+		results := make(chan result, readers)
+		for range readers {
+			go func() {
+				v, err := c.get(ttl, load)
+				results <- result{v, err}
+			}()
+		}
+		synctest.Wait()
+		if loads.Load() != 1 {
+			t.Errorf("stale readers started %d refreshes, want 1", loads.Load())
+		}
+		for range readers {
+			select {
+			case got := <-results:
+				if got.err != nil || got.value != 1 {
+					t.Errorf("stale read = %d, %v", got.value, got.err)
+				}
+			default:
+				t.Error("a stale reader waited for the blocked refresh")
+			}
+		}
+		unblock()
+		synctest.Wait()
+		if v, err := c.get(time.Hour, func() (int, error) { return 99, nil }); err != nil || v != 2 {
+			t.Fatalf("completed refresh was not published: %d, %v", v, err)
+		}
+	})
 }
 
 func TestStaleCacheDoesNotKeepFailures(t *testing.T) {

@@ -104,7 +104,7 @@ type AgentRuntime struct {
 	// their transcript never got.
 	codexRepaired   sync.Map
 	codexSync       sync.Map // session id -> *codexSyncState
-	openSyncs       sync.Map // session id -> chan struct{}, closed when its background sync after open ends
+	openSyncs       openSessionSyncs
 	sessionIndex    *sessionindex.Index
 	catalog         *tools.Catalog
 	tools           *tools.Registry
@@ -155,7 +155,8 @@ type AgentRuntime struct {
 	// live is each running turn's latest model input, for side questions.
 	live   map[string][]inference.LlmMessage
 	liveMu sync.Mutex
-	// sideCtx ends in-flight side questions at shutdown.
+	// sideCtx owns side questions and external-agent metadata/discovery work
+	// until shutdown; it outlives the requests that schedule that work.
 	sideCtx    context.Context
 	sideCancel context.CancelFunc
 	// sideBusy holds side chats with a question in flight.
@@ -187,30 +188,32 @@ func WithKeyStore(dataDir string, cfg config.Config, keys config.KeyStore) *Agen
 	agents := agent.NewRegistry()
 	_ = agents.Register(agent.DefaultTemplate())
 	r := &AgentRuntime{
-		dataDir:       dataDir,
-		config:        cfg,
-		store:         store,
-		transcripts:   transcript.NewStore(filepath.Join(dataDir, "sessions")),
-		catalog:       catalog,
-		tools:         registry,
-		shell:         shellTool,
-		ask:           askTool,
-		browser:       browserTool,
-		agents:        agents,
-		codex:         codex.NewManager(),
-		codexThreads:  map[string]*codexThread{},
-		broker:        permission.NewBroker(),
-		snaps:         snapshotStore(dataDir),
-		worktrees:     worktree.New(filepath.Join(dataDir, "worktrees")),
-		providerCache: map[string]inference.Provider{},
-		thinkingCache: map[string]inference.Provider{},
-		fetchModels:   networkModelFetcher,
-		hooks:         hooks.NewManager(dataDir),
-		started:       map[string]bool{},
-		live:          map[string][]inference.LlmMessage{},
-		sideBusy:      map[string]bool{},
+		dataDir:        dataDir,
+		config:         cfg,
+		store:          store,
+		transcripts:    transcript.NewStore(filepath.Join(dataDir, "sessions")),
+		catalog:        catalog,
+		tools:          registry,
+		shell:          shellTool,
+		ask:            askTool,
+		browser:        browserTool,
+		agents:         agents,
+		codex:          codex.NewManager(),
+		codexDiscovery: codexDiscovery{pace: 1},
+		codexThreads:   map[string]*codexThread{},
+		broker:         permission.NewBroker(),
+		snaps:          snapshotStore(dataDir),
+		worktrees:      worktree.New(filepath.Join(dataDir, "worktrees")),
+		providerCache:  map[string]inference.Provider{},
+		thinkingCache:  map[string]inference.Provider{},
+		fetchModels:    networkModelFetcher,
+		hooks:          hooks.NewManager(dataDir),
+		started:        map[string]bool{},
+		live:           map[string][]inference.LlmMessage{},
+		sideBusy:       map[string]bool{},
 	}
 	r.sideCtx, r.sideCancel = context.WithCancel(context.Background())
+	r.claudeCatalog.status.background = r.runClaudeRefresh
 	r.jobs = newJobBook(r)
 	if shellTool != nil {
 		shellTool.Observe(r.jobs)

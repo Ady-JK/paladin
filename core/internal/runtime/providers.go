@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Ady-JK/paladin/core/internal/config"
+	"github.com/Ady-JK/paladin/core/internal/errlog"
 	"github.com/Ady-JK/paladin/core/internal/inference"
 )
 
@@ -149,8 +150,13 @@ func (r *AgentRuntime) addProviderLocked(name, url, apiType, key string) (config
 	}
 	if err := r.store.SaveProviders(file); err != nil {
 		// The catalog write failed, so the provider does not exist: drop
-		// the orphan secret rather than leaving it behind.
-		_ = r.store.Keys.Delete(name)
+		// the orphan secret rather than leaving it behind. The write error
+		// is what the caller needs; a failed removal is only recorded, so
+		// someone can find the stranded credential.
+		if delErr := r.store.Keys.Delete(name); delErr != nil {
+			errlog.Global(r.dataDir, "providers:orphaned-key",
+				fmt.Sprintf("provider %q was not added, but its stored key could not be removed: %v", name, delErr))
+		}
 		return config.ProviderInfo{}, err
 	}
 	r.evictProviderCache()

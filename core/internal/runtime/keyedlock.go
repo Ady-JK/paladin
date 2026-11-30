@@ -2,9 +2,9 @@ package runtime
 
 import "sync"
 
-// keyedLock is a mutex per key (a session id). An entry lives only while
-// someone holds or waits for it, so a long-running process keeps none for
-// the sessions it has finished with.
+// keyedLock is a mutex per key, such as a session or job id. An entry lives
+// only while someone holds or waits for it, so completed work does not leave
+// an accumulating set of idle locks.
 type keyedLock struct {
 	mu   sync.Mutex
 	held map[string]*keyedEntry

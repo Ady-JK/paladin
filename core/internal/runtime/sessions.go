@@ -289,7 +289,7 @@ func (r *AgentRuntime) DeleteSession(sessionID, cwd string) (bool, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return false, fmt.Errorf("session id is required")
 	}
-	r.awaitOpenSync(sessionID, 20*time.Second)
+	r.openSyncs.await(sessionID, 20*time.Second)
 	sess, loadErr := r.transcripts.Load(cwd, sessionID)
 	if loadErr == nil && sess.Meta.Harness != nil && sess.Meta.Harness.Name == HarnessClaude {
 		r.claudeDiscovery.importMu.Lock()
@@ -366,44 +366,4 @@ func (r *AgentRuntime) ForkSession(sessionID, cwd string) (session.SessionInfo, 
 // RenameSession sets (or clears) a session's title.
 func (r *AgentRuntime) RenameSession(sessionID, cwd, title string) error {
 	return r.transcripts.Rename(cwd, sessionID, title)
-}
-
-// syncInBackground reads a linked session's external history without holding
-// the caller up. A change reaches the open chat as a session/refresh event; a
-// failure only means the next open (or the periodic sync) tries again.
-func (r *AgentRuntime) syncInBackground(sessionID, cwd string) {
-	done := make(chan struct{})
-	if _, busy := r.openSyncs.LoadOrStore(sessionID, done); busy {
-		return
-	}
-	go func() {
-		defer func() {
-			r.openSyncs.Delete(sessionID)
-			close(done)
-		}()
-		changed, err := r.SyncSession(sessionID, cwd)
-		if err != nil {
-			// A disconnected Codex must not make the local history unreadable.
-			log.Printf("codex: refresh session %s: %v", sessionID, err)
-			return
-		}
-		if changed {
-			r.hub.PublishSession(sessionID, "session/refresh")
-		}
-	}()
-}
-
-// awaitOpenSync lets a background sync started by an open finish before the
-// caller removes the session's files, so it cannot write into a directory that
-// is being deleted. It gives up after limit: the sync is bounded by its own
-// timeouts anyway.
-func (r *AgentRuntime) awaitOpenSync(sessionID string, limit time.Duration) {
-	v, ok := r.openSyncs.Load(sessionID)
-	if !ok {
-		return
-	}
-	select {
-	case <-v.(chan struct{}):
-	case <-time.After(limit):
-	}
 }

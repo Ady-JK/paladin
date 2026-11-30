@@ -453,3 +453,23 @@ func TestResolvedProviderReportsImageCapability(t *testing.T) {
 		t.Fatal("an undescribed model must stay permissive")
 	}
 }
+
+func TestNetworkCatalogDoesNotRaiseProxyTokenLimits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/models" {
+			fmt.Fprint(w, `{"data":[{"id":"claude-haiku-4-5-20251001","max_input_tokens":200000,"max_output_tokens":64000}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":[{"model_name":"claude-haiku-4-5-20251001","model_info":{"max_input_tokens":1000000,"max_output_tokens":128000}}]}`)
+	}))
+	defer server.Close()
+	got, err := networkModelFetcher(context.Background(), config.Provider{Name: "litellm", ApiType: config.ApiTypeOpenai, ApiURL: server.URL + "/v1"}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := got.Meta["claude-haiku-4-5-20251001"]
+	if meta.ContextWindow != 200000 || meta.MaxOutput != 64000 {
+		t.Fatalf("proxy limits inflated: %+v", meta)
+	}
+}

@@ -11,6 +11,11 @@ import (
 // waits for the very first load. Concurrent first callers share one load.
 // Failures are never cached, and a failed refresh drops the old value so the
 // next caller sees the error instead of a stale success.
+//
+// background owns the refresh goroutine: it runs the function and reports
+// whether it was admitted. A refusal (the owner is shutting down) leaves the
+// stale value in place and tries again on a later read. A nil background starts
+// a plain goroutine, for caches with nothing to join.
 type staleCache[T any] struct {
 	mu         sync.Mutex
 	loadMu     sync.Mutex
@@ -18,6 +23,7 @@ type staleCache[T any] struct {
 	ok         bool
 	at         time.Time
 	refreshing bool
+	background func(run func()) bool
 }
 
 func (c *staleCache[T]) get(ttl time.Duration, load func() (T, error)) (T, error) {
@@ -25,8 +31,8 @@ func (c *staleCache[T]) get(ttl time.Duration, load func() (T, error)) (T, error
 	if c.ok {
 		v := c.val
 		if time.Since(c.at) >= ttl && !c.refreshing {
-			c.refreshing = true
-			go c.refresh(load)
+			// Held under mu, so refresh cannot clear the flag before it is set.
+			c.refreshing = c.startRefresh(load)
 		}
 		c.mu.Unlock()
 		return v, nil
@@ -50,6 +56,15 @@ func (c *staleCache[T]) get(ttl time.Duration, load func() (T, error)) (T, error
 	c.val, c.ok, c.at = v, true, time.Now()
 	c.mu.Unlock()
 	return v, nil
+}
+
+func (c *staleCache[T]) startRefresh(load func() (T, error)) bool {
+	run := func() { c.refresh(load) }
+	if c.background == nil {
+		go run()
+		return true
+	}
+	return c.background(run)
 }
 
 func (c *staleCache[T]) refresh(load func() (T, error)) {

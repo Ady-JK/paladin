@@ -38,8 +38,8 @@ func waitForTool(t *testing.T, rt *AgentRuntime, sid, ws, args string) (map[stri
 // A wait naming a job id blocks until that job exits and answers with its
 // exit code and output tail, marked reported so no notice repeats it.
 func TestWaitTargetsAJobAndReturnsItsResult(t *testing.T) {
-	setJobWatch(t, 10*time.Minute, 30*time.Minute, time.Hour)
 	rt, ws, sid, _ := agentRuntime(t, func(c modelCall) modelReply { return modelReply{Text: "ok"} })
+	rt.jobs.watchPolicy = quickJobWatch(10*time.Minute, 30*time.Minute, time.Hour)
 
 	shell, _ := rt.tools.Get("shell")
 	started, err := shell.Call(json.RawMessage(`{"action":"run","command":"echo target-done","background":true,"notify":true}`), jobCtx(t, rt, sid, ws))
@@ -80,8 +80,8 @@ func TestWaitTargetsAJobAndReturnsItsResult(t *testing.T) {
 // A no-target wait ends at the first job completion; a second job that
 // finishes meanwhile rides along in the same batch.
 func TestWaitWithNoTargetBatchesEveryFinishedJob(t *testing.T) {
-	setJobWatch(t, 10*time.Minute, 30*time.Minute, time.Hour)
 	rt, ws, sid, _ := agentRuntime(t, func(c modelCall) modelReply { return modelReply{Text: "ok"} })
+	rt.jobs.watchPolicy = quickJobWatch(10*time.Minute, 30*time.Minute, time.Hour)
 
 	shell, _ := rt.tools.Get("shell")
 	for _, cmd := range []string{"echo one", "echo two"} {

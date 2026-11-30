@@ -22,8 +22,7 @@ import (
 const refreshTimeout = 30 * time.Second
 
 // CatalogFetch is one provider's listing: the model ids plus whatever
-// metadata the provider publishes about them (nil when it publishes
-// none, which is every provider but OpenCode Go and GitHub Copilot today).
+// metadata the provider publishes about them (nil for an ids-only listing).
 type CatalogFetch struct {
 	Models  []string
 	Meta    map[string]config.ModelMeta
@@ -107,10 +106,12 @@ func networkModelFetcher(ctx context.Context, p config.Provider, apiKey string) 
 				out = make(map[string]config.ModelMeta)
 			}
 			current := out[id]
-			if m.ContextWindow > 0 {
+			// Pricing metadata may describe a different deployment behind the
+			// alias. Never raise a limit published by the proxy's models API.
+			if m.ContextWindow > 0 && (current.ContextWindow <= 0 || m.ContextWindow < current.ContextWindow) {
 				current.ContextWindow = m.ContextWindow
 			}
-			if m.MaxOutput > 0 {
+			if m.MaxOutput > 0 && (current.MaxOutput <= 0 || m.MaxOutput < current.MaxOutput) {
 				current.MaxOutput = m.MaxOutput
 			}
 			current.Pricing = m.Pricing

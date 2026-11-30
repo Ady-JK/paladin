@@ -54,6 +54,37 @@ func TestRevertRefusesWhileAnOrphanJobIsAlive(t *testing.T) {
 	}
 }
 
+func TestRevertFindsOrphanDespiteAnotherSessionsMatchingJobID(t *testing.T) {
+	rt, ws, sid := undoRuntime(t, "")
+	turn(t, rt, sid, ws, "hi")
+	// Probe this process group only; this test never asks to stop the orphan.
+	rec := orphanJob(t, rt, sid, ws, syscall.Getpgrp())
+	other, err := rt.OpenSession("", ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDir := sessionDirOf(t, rt, other.SessionID)
+	rt.jobs.mu.Lock()
+	rt.jobs.live[rec.ID] = &JobRecord{ID: rec.ID, SessionID: other.SessionID, Status: tools.JobRunning, dir: otherDir}
+	rt.jobs.mu.Unlock()
+	t.Cleanup(func() {
+		rt.jobs.mu.Lock()
+		delete(rt.jobs.live, rec.ID)
+		rt.jobs.mu.Unlock()
+	})
+
+	preview, err := rt.RevertPreview(sid, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.BlockingJobs) != 1 || preview.BlockingJobs[0].ID != rec.ID || preview.BlockingJobs[0].PID != rec.PID || preview.BlockingJobs[0].Live {
+		t.Fatalf("orphan missing from preview: %+v", preview.BlockingJobs)
+	}
+	if _, err := rt.RevertSession(sid, "", 0); err == nil {
+		t.Fatal("revert ignored an alive orphan because another session reused its job ID")
+	}
+}
+
 // RevertKillJobs stops an alive orphan's process group, finalizes its
 // record, and lets the revert through — the running-jobs panel cannot
 // do any of that for a job an earlier run left behind.

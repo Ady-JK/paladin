@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -119,5 +121,34 @@ func TestCustomizeChecksSettingsFiles(t *testing.T) {
 	st, err := rt.CustomSet("reminder.plan", "Keep going before you stop.")
 	if err != nil || len(st.Missing) != 1 || st.Missing[0] != "steps" {
 		t.Fatalf("missing %v %+v", err, st.Missing)
+	}
+}
+
+// The id and skill name arrive from the renderer and select a file, so an
+// unknown one must be refused before anything is written or removed.
+func TestCustomizationRefusesUnknownIdsAndSkillNames(t *testing.T) {
+	rt, _ := testRuntime(t)
+	for _, id := range []string{"", "../prompt", "no.such.item", "skill.../x"} {
+		if _, err := rt.CustomGet(id); err == nil {
+			t.Errorf("CustomGet(%q) succeeded", id)
+		}
+		if _, err := rt.CustomSet(id, "text"); err == nil {
+			t.Errorf("CustomSet(%q) succeeded", id)
+		}
+		if _, err := rt.CustomReset(id); err == nil {
+			t.Errorf("CustomReset(%q) succeeded", id)
+		}
+	}
+	for _, name := range []string{"", ".", "..", "a/b", `a\b`, "../x"} {
+		if err := rt.SkillEnabledSet(name, false); err == nil {
+			t.Errorf("SkillEnabledSet(%q) succeeded", name)
+		}
+	}
+	if disabled := rt.loadSettings().DisabledSkills; len(disabled) != 0 {
+		t.Errorf("a refused skill name was recorded: %v", disabled)
+	}
+	entries, _ := os.ReadDir(filepath.Join(rt.dataDir, "config", "custom"))
+	if len(entries) != 0 {
+		t.Errorf("a refused id wrote files: %v", entries)
 	}
 }

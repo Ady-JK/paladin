@@ -69,7 +69,11 @@ type JobRecord struct {
 }
 
 type jobBook struct {
-	rt *AgentRuntime
+	rt          *AgentRuntime
+	watchPolicy jobWatchPolicy // Configured before any jobs start.
+	// Keep a job's record writes and monitor transitions in order without
+	// holding the live-map mutex across disk I/O or blocking other jobs.
+	lifecycle keyedLock
 
 	mu         sync.Mutex
 	live       map[string]*JobRecord
@@ -94,7 +98,7 @@ type jobBook struct {
 }
 
 func newJobBook(rt *AgentRuntime) *jobBook {
-	return &jobBook{rt: rt, live: map[string]*JobRecord{}, candidates: map[string]*JobRecord{},
+	return &jobBook{rt: rt, watchPolicy: defaultJobWatchPolicy(), live: map[string]*JobRecord{}, candidates: map[string]*JobRecord{},
 		notices: map[string][]agent.Notice{}, stops: map[string]chan struct{}{}, waited: map[string]chan struct{}{}}
 }
 
@@ -157,6 +161,7 @@ func (b *jobBook) runningJob(sessionID, jobID string) bool {
 }
 
 func (b *jobBook) JobStarted(e tools.JobEvent) {
+	defer b.lifecycle.lock(e.ID)()
 	rec := &JobRecord{ID: e.ID, SessionID: e.SessionID, Workspace: e.Workspace, CallID: e.CallID,
 		Command: e.Command, StartedAt: e.StartedAt, Status: tools.JobRunning, dir: e.SessionDir,
 		Turn: -1, Candidate: e.Candidate, Notify: e.Notify}
@@ -174,6 +179,7 @@ func (b *jobBook) JobStarted(e tools.JobEvent) {
 }
 
 func (b *jobBook) JobSpawned(e tools.JobEvent) {
+	defer b.lifecycle.lock(e.ID)()
 	b.mu.Lock()
 	rec := b.live[e.ID]
 	if rec == nil {
@@ -198,6 +204,7 @@ func (b *jobBook) JobSpawned(e tools.JobEvent) {
 // JobBackgrounded marks a foreground command that outlived its wait. It is
 // watched from here on, like a background job that asked to be told.
 func (b *jobBook) JobBackgrounded(e tools.JobEvent) {
+	defer b.lifecycle.lock(e.ID)()
 	b.mu.Lock()
 	rec := b.candidates[e.ID]
 	delete(b.candidates, e.ID)
@@ -225,6 +232,22 @@ func (b *jobBook) JobFinished(e tools.JobEvent) {
 	// lets quiesceMonitors drain in-flight finalizes too.
 	b.finalizes.Add(1)
 	defer b.finalizes.Done()
+	rec, finalized := b.finalizeRecord(e)
+	if !finalized {
+		return
+	}
+	// The detached card still holds its running snapshot, so refresh it.
+	// Publish and wake outside the job's lock: delivery may re-enter runtime
+	// bookkeeping, while the persisted record is already finalized.
+	b.rt.hub.PublishSession(rec.SessionID, "session/refresh")
+	b.jobDone(rec.SessionID)
+	if rec.Auto || rec.Notify || e.KilledByUser {
+		b.rt.wakeSession(rec.SessionID, rec.Workspace)
+	}
+}
+
+func (b *jobBook) finalizeRecord(e tools.JobEvent) (JobRecord, bool) {
+	defer b.lifecycle.lock(e.ID)()
 	b.mu.Lock()
 	rec := b.live[e.ID]
 	if rec == nil {
@@ -232,7 +255,7 @@ func (b *jobBook) JobFinished(e tools.JobEvent) {
 		// was a job, so it leaves no record behind.
 		delete(b.candidates, e.ID)
 		b.mu.Unlock()
-		return
+		return JobRecord{}, false
 	}
 	if stop := b.stops[e.ID]; stop != nil {
 		close(stop)
@@ -240,12 +263,10 @@ func (b *jobBook) JobFinished(e tools.JobEvent) {
 	}
 	b.mu.Unlock()
 	if rec.Finalized {
-		return
+		return JobRecord{}, false
 	}
 	rec.Status, rec.ExitCode, rec.EndedAt = e.Status, e.ExitCode, e.EndedAt
 	rec.KilledByUser = e.KilledByUser
-	wake := rec.Auto || rec.Notify || e.KilledByUser
-	sessionID, workspace := rec.SessionID, rec.Workspace
 	b.mu.Lock()
 	rec.Finalized = true
 	delete(b.live, e.ID)
@@ -253,75 +274,7 @@ func (b *jobBook) JobFinished(e tools.JobEvent) {
 	if err := writeJobRecord(rec); err != nil {
 		log.Printf("jobs: finalize %s: %v", e.ID, err)
 	}
-	// The card's own result is the snapshot taken when the command detached,
-	// so it would read "running" forever: tell the app the job is gone and
-	// let it read the session again.
-	b.rt.hub.PublishSession(sessionID, "session/refresh")
-	// A blocked wait call re-reads job state at the next completion.
-	b.jobDone(sessionID)
-	// A finished job's notice still has to reach an idle session.
-	if wake {
-		b.rt.wakeSession(sessionID, workspace)
-	}
-}
-
-// How a background job is watched. The monitor samples the job's log size
-// every jobCheckEvery (cheap: a stat, no model call) and wakes the agent only
-// for a reason: an hourly note while the log keeps growing, or a stall note
-// when it has gone quiet. Variables so tests can shorten them.
-var (
-	jobCheckEvery    = 30 * time.Second
-	jobProgressEvery = time.Hour
-	jobStallAfter    = 10 * time.Minute
-	jobStuckAfter    = 30 * time.Minute
-)
-
-const (
-	noticeProgress = "job_progress"
-	noticeStalled  = "job_stalled"
-	noticeStuck    = "job_stuck"
-)
-
-// logWatch decides which notice a job is due from the size of its log. It
-// holds no timer: the caller feeds it the clock and the size.
-//
-//	stage 0  printing, or quiet for less than jobStallAfter
-//	stage 1  stall notice sent; a second one is due at jobStuckAfter
-//	stage 2  presumed-stuck notice sent; nothing more until it prints again
-//
-// Any new output sends it back to stage 0, so a job that wakes up gets the
-// full silent window again.
-type logWatch struct {
-	size     int64
-	grewAt   time.Time
-	noticeAt time.Time
-	stage    int
-}
-
-func newLogWatch(now time.Time, size int64) *logWatch {
-	return &logWatch{size: size, grewAt: now, noticeAt: now}
-}
-
-// step records the log's size at now and returns the notice that is due, or
-// the empty string. It also reports how long the log has been silent.
-func (w *logWatch) step(now time.Time, size int64) (kind string, silent time.Duration) {
-	if size > w.size {
-		w.grewAt, w.stage = now, 0
-	}
-	w.size = size
-	silent = now.Sub(w.grewAt)
-	switch {
-	case w.stage == 0 && silent >= jobStallAfter:
-		w.stage, w.noticeAt = 1, now
-		return noticeStalled, silent
-	case w.stage == 1 && silent >= jobStuckAfter:
-		w.stage, w.noticeAt = 2, now
-		return noticeStuck, silent
-	case w.stage == 0 && now.Sub(w.noticeAt) >= jobProgressEvery:
-		w.noticeAt = now
-		return noticeProgress, silent
-	}
-	return "", silent
+	return *rec, true
 }
 
 // startMonitor watches a background job until it ends. Auto-backgrounded jobs
@@ -341,12 +294,13 @@ func (b *jobBook) startMonitor(rec *JobRecord) {
 	// counter is zero must happen before any Wait, or a quiesce racing
 	// this registration could return before the goroutine is counted.
 	b.monitors.Add(1)
+	policy := b.watchPolicy
 	b.mu.Unlock()
 	go func() {
 		defer b.monitors.Done()
-		ticker := time.NewTicker(jobCheckEvery)
+		ticker := time.NewTicker(policy.checkEvery)
 		defer ticker.Stop()
-		watch := newLogWatch(time.Now(), tools.LogSize(logPath))
+		watch := newLogWatch(time.Now(), tools.LogSize(logPath), policy)
 		n := 0
 		for {
 			select {
@@ -522,7 +476,11 @@ func (b *jobBook) orphans(sessionDir string) []JobRecord {
 	defer b.mu.Unlock()
 	var out []JobRecord
 	for _, rec := range readJobRecords(sessionDir) {
-		if _, live := b.live[rec.ID]; !live && !rec.Finalized {
+		// Short job IDs can be reused after restart; the record's directory
+		// establishes its owner even when legacy metadata omits SessionID.
+		live := b.live[rec.ID]
+		current := live != nil && filepath.Clean(live.dir) == filepath.Clean(sessionDir)
+		if !current && !rec.Finalized {
 			rec.dir = sessionDir
 			out = append(out, rec)
 		}

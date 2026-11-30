@@ -10,30 +10,34 @@ import (
 	"github.com/Ady-JK/paladin/core/internal/tools"
 )
 
-// setJobWatch shortens (or pins) the monitor's timings for one test and
-// restores them afterwards. Register it before any cleanup that cancels
-// jobs: cleanups run last-in first-out, so the jobs stop before the
-// timings change back under their monitors.
-func setJobWatch(t *testing.T, stall, stuck, progress time.Duration) {
-	t.Helper()
-	oldCheck, oldProgress, oldStall, oldStuck, oldYield := jobCheckEvery, jobProgressEvery, jobStallAfter, jobStuckAfter, tools.DefaultShellYieldMs
-	jobCheckEvery, jobProgressEvery, jobStallAfter, jobStuckAfter = 20*time.Millisecond, progress, stall, stuck
-	tools.DefaultShellYieldMs = 20
-	t.Cleanup(func() {
-		jobCheckEvery, jobProgressEvery, jobStallAfter, jobStuckAfter = oldCheck, oldProgress, oldStall, oldStuck
-		tools.DefaultShellYieldMs = oldYield
-	})
+func quickJobWatch(stall, stuck, progress time.Duration) jobWatchPolicy {
+	return jobWatchPolicy{checkEvery: 20 * time.Millisecond, progressEvery: progress, stallAfter: stall, stuckAfter: stuck}
 }
 
 var watchEpoch = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
 func atMinute(m float64) time.Time { return watchEpoch.Add(time.Duration(m * float64(time.Minute))) }
 
+func TestLogWatchPoliciesAreIndependent(t *testing.T) {
+	fastBook, normalBook := newJobBook(nil), newJobBook(nil)
+	fastBook.watchPolicy.stallAfter = time.Minute
+	fast := newLogWatch(atMinute(0), 0, fastBook.watchPolicy)
+	normal := newLogWatch(atMinute(0), 0, normalBook.watchPolicy)
+	if kind, _ := fast.step(atMinute(1), 0); kind != noticeStalled {
+		t.Fatalf("custom policy at 1m = %q, want a stall notice", kind)
+	}
+	if kind, _ := normal.step(atMinute(1), 0); kind != "" {
+		t.Fatalf("one runtime's policy changed another watcher: %q", kind)
+	}
+	if kind, _ := normal.step(atMinute(10), 0); kind != noticeStalled {
+		t.Fatalf("default policy at 10m = %q, want a stall notice", kind)
+	}
+}
+
 // A job that never prints: one stall notice at 10 minutes, one presumed-stuck
 // notice at 30, then nothing however long it stays quiet.
 func TestLogWatchSilentJobNoticesTwiceThenStops(t *testing.T) {
-	setJobWatch(t, 10*time.Minute, 30*time.Minute, time.Hour)
-	w := newLogWatch(atMinute(0), 0)
+	w := newLogWatch(atMinute(0), 0, defaultJobWatchPolicy())
 
 	if kind, _ := w.step(atMinute(9.9), 0); kind != "" {
 		t.Fatalf("a notice before the silent window ended: %q", kind)
@@ -60,8 +64,7 @@ func TestLogWatchSilentJobNoticesTwiceThenStops(t *testing.T) {
 // New output sends a job back to the start: it gets a full silent window
 // again, and the stall and stuck notices can fire a second time.
 func TestLogWatchOutputResetsTheSilentWindow(t *testing.T) {
-	setJobWatch(t, 10*time.Minute, 30*time.Minute, time.Hour)
-	w := newLogWatch(atMinute(0), 0)
+	w := newLogWatch(atMinute(0), 0, defaultJobWatchPolicy())
 	if kind, _ := w.step(atMinute(10), 0); kind != noticeStalled {
 		t.Fatalf("first stall: %q", kind)
 	}
@@ -83,8 +86,7 @@ func TestLogWatchOutputResetsTheSilentWindow(t *testing.T) {
 // A job that keeps printing is mentioned once an hour and never reported
 // as stalled.
 func TestLogWatchProgressingJobGetsAnHourlyNotice(t *testing.T) {
-	setJobWatch(t, 10*time.Minute, 30*time.Minute, time.Hour)
-	w := newLogWatch(atMinute(0), 0)
+	w := newLogWatch(atMinute(0), 0, defaultJobWatchPolicy())
 	var got []string
 	var at []float64
 	size := int64(0)
@@ -102,8 +104,7 @@ func TestLogWatchProgressingJobGetsAnHourlyNotice(t *testing.T) {
 // A silence notice counts as the last word on the job, so the hourly note
 // is measured from it rather than firing the moment output resumes.
 func TestLogWatchHourlyNoticeRestartsAfterASilenceNotice(t *testing.T) {
-	setJobWatch(t, 10*time.Minute, 30*time.Minute, time.Hour)
-	w := newLogWatch(atMinute(0), 0)
+	w := newLogWatch(atMinute(0), 0, defaultJobWatchPolicy())
 	if kind, _ := w.step(atMinute(10), 0); kind != noticeStalled {
 		t.Fatalf("stall: %q", kind)
 	}
@@ -188,8 +189,15 @@ func TestAfterTurnWakesASessionWithAStrandedNotice(t *testing.T) {
 // watchJob runs one shell call through a real session and waits until the
 // model has been shown one notice containing every wanted string. It
 // returns that notice and cancels the job afterwards.
-func watchJob(t *testing.T, args map[string]any, want ...string) string {
+func watchJob(t *testing.T, policy jobWatchPolicy, args map[string]any, want ...string) string {
 	t.Helper()
+	// Foreground handoff needs a short shell wait. Restore it after cleanup
+	// has stopped the test's job and drained its monitor and finalizer.
+	if background, _ := args["background"].(bool); !background {
+		oldYield := tools.DefaultShellYieldMs
+		tools.DefaultShellYieldMs = 20
+		t.Cleanup(func() { tools.DefaultShellYieldMs = oldYield })
+	}
 	var mu sync.Mutex
 	var seen []string
 	rt, ws, sid, _ := agentRuntime(t, func(c modelCall) modelReply {
@@ -201,6 +209,7 @@ func watchJob(t *testing.T, args map[string]any, want ...string) string {
 		}
 		return modelReply{Calls: []mockToolCall{call("shell", args)}}
 	})
+	rt.jobs.watchPolicy = policy
 	t.Cleanup(func() {
 		for _, id := range rt.jobs.running(sid) {
 			_, _ = rt.shell.Call([]byte(`{"action":"cancel","job_id":"`+id+`"}`), &tools.ToolCtx{SessionID: sid})
@@ -246,8 +255,7 @@ func watchJob(t *testing.T, args map[string]any, want ...string) string {
 // A foreground command that outlives its wait becomes an auto job. When it
 // goes quiet the session is woken with the tail of its log.
 func TestAutoJobStallNoticeWakesIdleSessionWithLogTail(t *testing.T) {
-	setJobWatch(t, 80*time.Millisecond, time.Hour, time.Hour)
-	got := watchJob(t, map[string]any{"command": "echo hi-from-job; sleep 20"},
+	got := watchJob(t, quickJobWatch(80*time.Millisecond, time.Hour, time.Hour), map[string]any{"command": "echo hi-from-job; sleep 20"},
 		noticeStalled, "last_output", "hi-from-job", "silent_for")
 	if strings.Contains(got, "job_running") {
 		t.Fatalf("the old five-minute running notice is back: %s", got)
@@ -257,15 +265,13 @@ func TestAutoJobStallNoticeWakesIdleSessionWithLogTail(t *testing.T) {
 // A job started with background true is watched from the start, not only
 // when a foreground call hands it over.
 func TestExplicitBackgroundJobIsWatched(t *testing.T) {
-	setJobWatch(t, 80*time.Millisecond, time.Hour, time.Hour)
-	watchJob(t, map[string]any{"command": "sleep 20", "background": true},
+	watchJob(t, quickJobWatch(80*time.Millisecond, time.Hour, time.Hour), map[string]any{"command": "sleep 20", "background": true},
 		noticeStalled, "(no output yet)")
 }
 
 // The same job, still printing, gets the hourly note instead of a stall.
 func TestProgressNoticeWhileTheLogKeepsGrowing(t *testing.T) {
-	setJobWatch(t, time.Hour, 2*time.Hour, 150*time.Millisecond)
-	got := watchJob(t, map[string]any{"command": "while true; do echo tick; sleep 0.01; done", "background": true},
+	got := watchJob(t, quickJobWatch(time.Hour, 2*time.Hour, 150*time.Millisecond), map[string]any{"command": "while true; do echo tick; sleep 0.01; done", "background": true},
 		noticeProgress, "last_output", "tick")
 	if strings.Contains(got, noticeStalled) {
 		t.Fatalf("a job that is printing was reported stalled: %s", got)
@@ -275,7 +281,6 @@ func TestProgressNoticeWhileTheLogKeepsGrowing(t *testing.T) {
 // notify:false is a request to hear nothing about the job, so no monitor
 // runs for it and the agent is never woken for it.
 func TestBackgroundJobWithNotifyFalseIsNotWatched(t *testing.T) {
-	setJobWatch(t, 40*time.Millisecond, time.Hour, time.Hour)
 	var mu sync.Mutex
 	var seen []string
 	rt, ws, sid, _ := agentRuntime(t, func(c modelCall) modelReply {
@@ -287,6 +292,7 @@ func TestBackgroundJobWithNotifyFalseIsNotWatched(t *testing.T) {
 		}
 		return modelReply{Calls: []mockToolCall{call("shell", map[string]any{"command": "sleep 20", "background": true, "notify": false})}}
 	})
+	rt.jobs.watchPolicy = quickJobWatch(40*time.Millisecond, time.Hour, time.Hour)
 	t.Cleanup(func() {
 		for _, id := range rt.jobs.running(sid) {
 			_, _ = rt.shell.Call([]byte(`{"action":"cancel","job_id":"`+id+`"}`), &tools.ToolCtx{SessionID: sid})

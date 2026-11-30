@@ -76,3 +76,44 @@ func BenchmarkIDEOpenFileChecks(b *testing.B) {
 		}
 	})
 }
+
+func TestIDEFileStatusRevealsNothingAboutFilesOutsideTheWorkspace(t *testing.T) {
+	rt, _ := testRuntime(t)
+	ws, other := t.TempDir(), t.TempDir()
+	outside := filepath.Join(other, "private.txt")
+	if err := os.WriteFile(outside, []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The version a caller could only know by having read the file.
+	read, err := IDEReadFile(other, outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(ws, "link.txt")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	inputs := map[string]string{
+		"absolute outside": outside,
+		"dot-dot":          filepath.Join(ws, "..", filepath.Base(other), "private.txt"),
+		"symlink out":      link,
+		"relative":         "link.txt",
+	}
+	for name, path := range inputs {
+		got, err := rt.IDEFileStatuses(ws, []IDEFileCheck{{Path: path, Version: read.Version}})
+		if err != nil || len(got) != 1 || got[0].State != "unavailable" {
+			t.Errorf("%s: statuses=%+v error=%v, want one unavailable entry", name, got, err)
+		}
+	}
+}
+
+func TestIDEFileStatusRefusesMoreThanTheCheckLimit(t *testing.T) {
+	rt, _ := testRuntime(t)
+	ws := t.TempDir()
+	if _, err := rt.IDEFileStatuses(ws, make([]IDEFileCheck, 129)); err == nil {
+		t.Fatal("129 checks were accepted")
+	}
+	if _, err := rt.IDEFileStatuses(ws, make([]IDEFileCheck, 128)); err != nil {
+		t.Fatalf("128 checks were refused: %v", err)
+	}
+}

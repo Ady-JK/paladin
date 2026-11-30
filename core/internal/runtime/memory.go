@@ -68,6 +68,21 @@ func (r *AgentRuntime) refreshSessionIndex(ctx context.Context) error {
 	return err
 }
 
+// ReleaseSessionIndex closes the session-search index, the last owner of its
+// database handle. ShutdownTurns deliberately leaves it open because requests
+// the host already admitted may still search; call this once the host knows
+// they have finished. Searches after it fall back to scanning transcripts, and
+// calling it again is a no-op.
+func (r *AgentRuntime) ReleaseSessionIndex() error {
+	if r.sessionIndex == nil {
+		return nil
+	}
+	if err := r.sessionIndex.Close(); err != nil {
+		return fmt.Errorf("close session index: %w", err)
+	}
+	return nil
+}
+
 // MemoryView is one memory store as the settings pane shows it.
 type MemoryView struct {
 	Target  string   `json:"target"`
