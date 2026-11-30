@@ -27,7 +27,6 @@ import {
 } from "./live";
 import { agentStatus, openSession, refreshSessions } from "./sessions";
 import { sessionActivityChanged } from "../core/sessionActivity";
-import { formatElapsed } from "./workingBar";
 import { createAgentTab, loadAgent, paintHead } from "./sidePane/agentTab";
 import { clip, errorText } from "./sidePane/utils";
 import { createChatTab, isBlankChat, sendChat } from "./sidePane/sideChat";
@@ -38,6 +37,10 @@ import { navigateBrowser, newBrowserTab, stopBrowserPick, updateBrowserToolbar }
 import { loadChangeDiff, newChangesTab, paintChangesTab } from "./sidePane/changesTab";
 import { wireSplitResize } from "./sidePane/splitResize";
 import { type ChangeTotal, paintTurnMarker, runningTurn, turnTotal } from "./sidePane/changeMarkers";
+import { closeSavedChats, openSavedChats, removeSavedChatRow, type SavedChatsMenu } from "./sidePane/savedChats";
+import { newJobsTab, paintJobsTab, stopJob } from "./sidePane/jobsTab";
+import { followNative, isFollowing, type PageBounds, stopFollow } from "./sidePane/followSurface";
+import { clearStillSoon, modalCoveringPage, overlayOver, showStill } from "./sidePane/nativeCover";
 
 export type { WebTab } from "./sidePane/types";
 import type {
@@ -309,14 +312,32 @@ export function openLocalBrowserURL(url: string): void {
 
 function browserEvent(raw: unknown): void {
   if (!raw || typeof raw !== "object") return;
-  const e = raw as { event?: string; sessionId?: string; url?: string; count?: number };
+  const e = raw as {
+    event?: string;
+    sessionId?: string;
+    url?: string;
+    count?: number;
+    tabs?: BrowserTab["pages"];
+    control?: "agent" | "user";
+    dialog?: BrowserTab["dialog"];
+  };
   if (!e.sessionId) return;
   if (e.event === "browser/opened" || e.event === "browser/activity") {
     openBrowserTab(e.sessionId, e.url ?? "");
+    const opened = tabsFor(e.sessionId).find((t): t is BrowserTab => t.kind === "browser");
+    if (opened) {
+      opened.pages = e.tabs ?? opened.pages;
+      opened.control = e.control ?? opened.control;
+      updateBrowserToolbar(opened);
+    }
     return;
   }
   const tab = tabsFor(e.sessionId).find((t): t is BrowserTab => t.kind === "browser");
   if (!tab) return;
+  tab.pages = e.tabs ?? tab.pages;
+  tab.control = e.control ?? tab.control;
+  if (e.dialog !== undefined) tab.dialog = e.dialog;
+  updateBrowserToolbar(tab);
   if (e.event === "browser/annotations") {
     tab.noteCount = Math.max(0, e.count ?? 0);
     updateBrowserToolbar(tab);
@@ -331,12 +352,14 @@ function browserEvent(raw: unknown): void {
       tab.body.remove();
     }
     sessionActivityChanged(e.sessionId);
-  } else if (e.event === "browser/navigated" && e.url) {
-    if (tab.url && tab.url !== e.url) stopBrowserPick(tab);
-    tab.url = e.url;
+  } else if (e.event === "browser/navigated" || e.event === "browser/tabs") {
+    const url = e.url ?? e.tabs?.find((page) => page.active)?.url;
+    if (!url) return;
+    if (tab.url && tab.url !== url) stopBrowserPick(tab);
+    tab.url = url;
     const input = tab.body.querySelector<HTMLInputElement>(".browser-url")!;
-    if (document.activeElement !== input) input.value = e.url;
-    tab.body.querySelector<HTMLElement>(".browser-status")!.textContent = e.url;
+    if (document.activeElement !== input) input.value = url;
+    tab.body.querySelector<HTMLElement>(".browser-status")!.textContent = url;
   }
 }
 
@@ -383,7 +406,7 @@ function paintLiveChanges(
 // and each call re-reads every recorded step (two git invocations per
 // step) even when the command changed nothing.
 let toolChangeTimer = 0;
-let toolChangePending: { sessionId: string; liveRow: HTMLElement | null; callId?: string } | null = null;
+let toolChangePending: { sessionId: string; liveRow: HTMLElement | null; callId?: string | undefined } | null = null;
 export function noteToolChange(sessionId: string, liveRow: HTMLElement | null | undefined, callId?: string): void {
   toolChangePending = { sessionId, liveRow: liveRow ?? null, callId };
   if (toolChangeTimer) return;
@@ -507,41 +530,6 @@ function jobsTab(sessionId: string): JobsTab | undefined {
   return tabsFor(sessionId).find((t): t is JobsTab => t.kind === "jobs");
 }
 
-function newJobsTab(sessionId: string): JobsTab {
-  const body = document.createElement("div");
-  body.className = "pane-jobs";
-  body.innerHTML =
-    `<div class="jobs-head"><span>Running commands</span><button type="button" class="jobs-refresh" title="Refresh">${icon("rl-pulse", "h-3.5 w-3.5")}</button></div>` +
-    `<div class="jobs-list"></div>` +
-    `<p class="jobs-note">Stop anything the agent left running. The agent is told which command you stopped.</p>`;
-  const tab: JobsTab = { kind: "jobs", key: `t${++nextKey}`, sessionId, title: "Running", body };
-  body.querySelector<HTMLButtonElement>(".jobs-refresh")!.addEventListener("click", () => void refreshRunningJobs());
-  body.addEventListener("click", (event) => {
-    const id = (event.target as HTMLElement).closest<HTMLElement>("[data-kill]")?.dataset.kill;
-    if (id) void killRunningJob(id);
-  });
-  return tab;
-}
-
-function paintJobsTab(tab: JobsTab): void {
-  const list = tab.body.querySelector<HTMLElement>(".jobs-list")!;
-  const mine = runningJobs.filter((job) => job.sessionId === tab.sessionId);
-  if (!mine.length) {
-    list.innerHTML = `<p class="jobs-empty">Nothing is running.</p>`;
-    return;
-  }
-  list.innerHTML = mine
-    .map(
-      (job) =>
-        `<div class="job-row">` +
-        `<div class="job-main"><code class="job-cmd" title="${escapeAttr(job.command)}">${escapeHtml(job.command)}</code>` +
-        `<span class="job-meta">${escapeHtml(formatElapsed(job.elapsedMs))}${job.auto ? " · auto" : ""}</span></div>` +
-        `<button type="button" class="job-kill" data-kill="${escapeAttr(job.id)}" title="Stop this command">${icon("pause", "h-3 w-3")}<span>Stop</span></button>` +
-        `</div>`,
-    )
-    .join("");
-}
-
 async function refreshRunningJobs(): Promise<void> {
   try {
     runningJobs = (await api.runningJobs()) ?? [];
@@ -555,18 +543,20 @@ async function refreshRunningJobs(): Promise<void> {
     ? `${mine.length} command${mine.length === 1 ? "" : "s"} running`
     : "Running commands";
   const tab = state.sessionId ? jobsTab(state.sessionId) : undefined;
-  if (tab) paintJobsTab(tab);
+  if (tab) paintJobsTab(tab, runningJobs);
 }
 
 async function killRunningJob(id: string): Promise<void> {
-  try {
-    await api.killJob(id);
-  } catch (error) {
-    toast(`Could not stop the command: ${errorText(error)}`, "error");
-    return;
-  }
-  toast("Stopped the command; the agent will be told.");
-  void refreshRunningJobs();
+  if (await stopJob(id)) void refreshRunningJobs();
+}
+
+function makeJobsTab(sessionId: string): JobsTab {
+  return newJobsTab(
+    sessionId,
+    `t${++nextKey}`,
+    () => void refreshRunningJobs(),
+    (id) => void killRunningJob(id),
+  );
 }
 
 function openJobsTab(): void {
@@ -576,12 +566,12 @@ function openJobsTab(): void {
   if (!set) return;
   let tab = jobsTab(sessionId);
   if (!tab) {
-    tab = newJobsTab(sessionId);
+    tab = makeJobsTab(sessionId);
     set.tabs.push(tab);
   }
   set.active = tab.key;
   showPane();
-  paintJobsTab(tab);
+  paintJobsTab(tab, runningJobs);
   void refreshRunningJobs();
 }
 
@@ -678,54 +668,6 @@ export function closeWebTabsForUrl(url: string): void {
   }
 }
 
-function modalCoveringPage(surface: HTMLElement | null): boolean {
-  const explorer = document.querySelector<HTMLElement>(".ide-explorer");
-  if (explorer && getComputedStyle(explorer).visibility !== "hidden") {
-    // The explorer stays open until its button is pressed, so it is often on
-    // screen beside the page, as a column of the IDE. Only a drawer that
-    // floats over the page (or one whose page cannot be measured) hides it.
-    if (!surface) return true;
-    const a = explorer.getBoundingClientRect();
-    const b = surface.getBoundingClientRect();
-    if (a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1) return true;
-  }
-  return ["settingsModal", "sessionModal", "confirmModal", "siteModal", "askModal"].some((id) => {
-    const el = document.getElementById(id);
-    return el && !el.classList.contains("hidden");
-  });
-}
-
-// ---- native pages follow their surface while it moves ----
-//
-// Electron positions a WebContentsView by integer pixel bounds in another
-// process, and a view cannot be clipped to a rounded, sliding panel: it does
-// not inherit a CSS transition. Without help, the 200ms a panel spends
-// opening or closing leaves the page pinned at its old rectangle, sticking
-// out past the panel it belongs to and painting over its neighbours. So
-// while the surface is moving, its bounds are sent once per frame. Nothing
-// is sent for a frame that did not move, and the loop stops a while after
-// the rectangle settles.
-let followFrame = 0;
-let followSurfaceEl: HTMLElement | null = null;
-let followApply: ((bounds: PageBounds) => void) | null = null;
-
-type PageBounds = { x: number; y: number; width: number; height: number };
-
-// A transition starts slow, so the first frames of an ease can look still.
-// Counting a run of identical frames — not just two — is what tells "the
-// panel is easing out of its rest pose" apart from "it has finished".
-const FOLLOW_SETTLE_FRAMES = 10;
-// However slow a panel is, the loop gives up after this, so a stuck value
-// can never leave a frame loop running for the life of the window.
-const FOLLOW_MAX_MS = 1500;
-
-function stopFollow(): void {
-  if (followFrame) cancelAnimationFrame(followFrame);
-  followFrame = 0;
-  followSurfaceEl = null;
-  followApply = null;
-}
-
 // currentSurface is the native page's HTML surface while one is really on
 // screen. A closed pane keeps its tab bodies in the DOM (that is how a tab
 // survives switching away), so "the tab exists" is not enough: the surface
@@ -759,7 +701,7 @@ function currentSurface(): { el: HTMLElement; apply: (bounds: PageBounds) => voi
 // animations are CSS transitions owned by other modules, so they are found
 // through the transition events they raise rather than through calls.
 function nudgeFollow(): void {
-  if (followFrame) return;
+  if (isFollowing()) return;
   const live = currentSurface();
   if (live) followNative(live.el, live.apply);
 }
@@ -769,44 +711,6 @@ function nudgeFollow(): void {
 // card, so any of them can move the page.
 document.addEventListener("transitionrun", nudgeFollow, true);
 window.addEventListener("resize", nudgeFollow);
-
-function followNative(surface: HTMLElement, apply: (bounds: PageBounds) => void): void {
-  followSurfaceEl = surface;
-  followApply = apply;
-  if (followFrame) return;
-  let last: PageBounds | null = null;
-  let steady = 0;
-  const startedAt = performance.now();
-  const step = (): void => {
-    followFrame = requestAnimationFrame(step);
-    const el = followSurfaceEl;
-    const send = followApply;
-    if (!el || !send || !el.isConnected || performance.now() - startedAt > FOLLOW_MAX_MS) {
-      stopFollow();
-      return;
-    }
-    const r = el.getBoundingClientRect();
-    if (r.width < 1 || r.height < 1) {
-      stopFollow();
-      return;
-    }
-    const next = { x: r.left, y: r.top, width: r.width, height: r.height };
-    const moved =
-      !last ||
-      Math.abs(next.x - last.x) > 0.5 ||
-      Math.abs(next.y - last.y) > 0.5 ||
-      Math.abs(next.width - last.width) > 0.5 ||
-      Math.abs(next.height - last.height) > 0.5;
-    if (!moved) {
-      if (++steady > FOLLOW_SETTLE_FRAMES) stopFollow();
-      return;
-    }
-    steady = 0;
-    last = next;
-    send(next);
-  };
-  followFrame = requestAnimationFrame(step);
-}
 
 function hideWebSurface(): void {
   if (!visibleWeb) return;
@@ -824,42 +728,12 @@ function hideWebSurface(): void {
 // the live view is detached; once the overlay is gone the live view comes
 // back and the still is dropped.
 
-// A bare sample grid over the surface finds any overlay without a list of
-// them: whatever answers a hit test there that is not the surface itself
-// is on top of it.
-const COVER_COLS = 7;
-const COVER_ROWS = 5;
-// The live view needs a moment to paint after it is re-attached; keeping
-// the still this long avoids a blank flash.
-const STILL_RELEASE_MS = 180;
-
 let nativeBrowserOn = false;
 let frozenSurface: HTMLElement | null = null;
 let freezing = false;
 
 function nativeOn(): boolean {
   return visibleWeb !== "" || nativeBrowserOn;
-}
-
-function overlayOver(surface: HTMLElement): boolean {
-  const r = surface.getBoundingClientRect();
-  if (r.width < 1 || r.height < 1) return false;
-  // The toast ignores the pointer, so a hit test cannot see it.
-  const toast = document.getElementById("toast");
-  if (toast && !toast.classList.contains("hidden")) {
-    const t = toast.getBoundingClientRect();
-    if (t.left < r.right && t.right > r.left && t.top < r.bottom && t.bottom > r.top) return true;
-  }
-  for (let col = 0; col < COVER_COLS; col++) {
-    for (let row = 0; row < COVER_ROWS; row++) {
-      const hit = document.elementFromPoint(
-        r.left + ((col + 0.5) / COVER_COLS) * r.width,
-        r.top + ((row + 0.5) / COVER_ROWS) * r.height,
-      );
-      if (hit && !surface.contains(hit)) return true;
-    }
-  }
-  return false;
 }
 
 // nativeTarget is the native page the pane wants on screen right now,
@@ -894,22 +768,10 @@ function pageCovered(surface: HTMLElement | null): boolean {
   return modalCoveringPage(surface) || (!!surface && overlayOver(surface));
 }
 
-function showStill(surface: HTMLElement, data: string): void {
-  surface.style.backgroundImage = `url("${data}")`;
-  surface.style.backgroundSize = "100% 100%";
-  surface.style.backgroundRepeat = "no-repeat";
-}
-
-function clearStill(surface: HTMLElement): void {
-  surface.style.backgroundImage = "";
-  surface.style.backgroundSize = "";
-  surface.style.backgroundRepeat = "";
-}
-
 function releaseStill(): void {
   const surface = frozenSurface;
   frozenSurface = null;
-  if (surface) window.setTimeout(() => clearStill(surface), STILL_RELEASE_MS);
+  if (surface) clearStillSoon(surface);
 }
 
 // freezeSurface captures the page that is still on screen, puts the still
@@ -1319,7 +1181,7 @@ function render(): void {
     paintHead(tab);
     void loadAgent(tab);
   }
-  if (tab?.kind === "jobs") paintJobsTab(tab);
+  if (tab?.kind === "jobs") paintJobsTab(tab, runningJobs);
   // After the pane has placed its bodies: Browser mode takes the active page
   // out of the pane while it is showing.
   paintBrowserMode();
@@ -1544,48 +1406,9 @@ export function syncSidePane(): void {
 
 // ---- saved side chats ----
 
-function closeMenu(): void {
-  menuEl.hidden = true;
-  historyBtn.setAttribute("aria-expanded", "false");
-}
-
-function ago(ms: number): string {
-  const min = Math.round((Date.now() - ms) / 60000);
-  if (min < 1) return "just now";
-  if (min < 60) return `${min}m ago`;
-  const h = Math.round(min / 60);
-  return h < 24 ? `${h}h ago` : `${Math.round(h / 24)}d ago`;
-}
-
-async function openMenu(): Promise<void> {
-  const sessionId = state.sessionId;
-  menuEl.hidden = false;
-  historyBtn.setAttribute("aria-expanded", "true");
-  if (!sessionId) {
-    menuItemsEl.innerHTML = `<p class="pane-menu-note">No conversation yet.</p>`;
-    return;
-  }
-  menuItemsEl.innerHTML = `<p class="pane-menu-note">Loading…</p>`;
-  try {
-    const chats = (await api.listSideChats(sessionId, state.cwd || null)) ?? [];
-    if (state.sessionId !== sessionId || menuEl.hidden) return;
-    menuItemsEl.innerHTML = chats.length
-      ? `<p class="pane-menu-label">Saved side chats</p>` +
-        chats
-          .map(
-            (c) =>
-              `<div class="pane-hist-item" data-chat="${escapeAttr(c.id)}">` +
-              `<button type="button" role="menuitem" class="pane-hist-open"><span class="truncate">${escapeHtml(c.title || "Side chat")}</span>` +
-              `<span class="pane-hist-meta">${ago(c.updatedAt)} · ${c.messageCount} messages</span></button>` +
-              `<button type="button" class="pane-hist-del" title="Delete" aria-label="Delete ${escapeAttr(c.title || "side chat")}">${icon("trash", "h-3 w-3")}</button>` +
-              `</div>`,
-          )
-          .join("")
-      : `<p class="pane-menu-note">No saved side chats.</p>`;
-  } catch (error) {
-    menuItemsEl.innerHTML = `<p class="pane-menu-note side-error">${escapeHtml(errorText(error))}</p>`;
-  }
-}
+const savedChats: SavedChatsMenu = { menu: menuEl, button: historyBtn, items: menuItemsEl };
+const closeMenu = (): void => closeSavedChats(savedChats);
+const openMenu = (): Promise<void> => openSavedChats(savedChats);
 
 async function reopenChat(chatId: string): Promise<void> {
   const set = currentSet();
@@ -1620,10 +1443,7 @@ async function deleteChat(chatId: string, row: HTMLElement): Promise<void> {
     toast(`Could not delete the side chat: ${errorText(error)}`, "error");
     return;
   }
-  row.remove();
-  if (!menuItemsEl.querySelector(".pane-hist-item")) {
-    menuItemsEl.innerHTML = `<p class="pane-menu-note">No saved side chats.</p>`;
-  }
+  removeSavedChatRow(savedChats, row);
   const set = currentSet();
   const open = set?.tabs.find((t) => t.kind === "chat" && t.chatId === chatId);
   if (open) closeTab(open.key);

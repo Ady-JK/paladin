@@ -132,13 +132,21 @@ function openWizard(wizard: Wizard): void {
     `<div class="question-card">` +
     `<div class="question-head">` +
     `<h3><span aria-hidden="true">ⓘ</span> Question</h3>` +
+    `<button type="button" data-ask="collapse" aria-expanded="true" aria-controls="askWizardBody">Hide questions</button>` +
     `<button type="button" data-ask="close" class="question-close" aria-label="Cancel question">✕</button>` +
-    `</div><div data-ask="body"></div></div>`;
+    `</div><div id="askWizardBody" data-ask="body"></div></div>`;
   const body = overlay.querySelector<HTMLElement>('[data-ask="body"]');
   if (!body) {
     return;
   }
   wizard.body = body;
+  const collapse = overlay.querySelector<HTMLButtonElement>('[data-ask="collapse"]')!;
+  collapse.addEventListener("click", () => {
+    body.hidden = !body.hidden;
+    collapse.setAttribute("aria-expanded", String(!body.hidden));
+    collapse.textContent = body.hidden ? "Show questions" : "Hide questions";
+    overlay.classList.toggle("is-collapsed", body.hidden);
+  });
   overlay.querySelector('[data-ask="close"]')?.addEventListener("click", () => {
     void cancelWizard();
   });
@@ -148,7 +156,7 @@ function openWizard(wizard: Wizard): void {
   // stops the ones it handles before they send a chat message or stop
   // the turn the wizard is answering.
   wizard.onKey = (event: KeyboardEvent) => {
-    if (active !== wizard) {
+    if (active !== wizard || body.hidden || event.target === collapse) {
       return;
     }
     if (event.key === "ArrowLeft") {

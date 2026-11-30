@@ -1,5 +1,5 @@
 // agentQuestion.ts draws a question an agent asked without stopping its work: an
-// inline form in the conversation, answered whenever the user likes. It is the
+// collapsible form pinned above the composer until answered. It is the
 // same card for every agent (Codex today); how the answer reaches the agent is the
 // core's adapter's business. The turn keeps running around an open question, the
 // composer stays usable, and an unsent draft survives the conversation being
@@ -20,6 +20,49 @@ const drafts = new Map<string, Draft[]>();
 // settled remembers the answers the user just sent, so a stale event that still
 // says "pending" cannot reopen a question they answered.
 const settled = new Map<string, Answer[]>();
+const expanded = new Map<string, boolean>();
+const pinned = new Map<HTMLElement, HTMLElement>();
+let dockQueued = false;
+let dockWired = false;
+
+// Move the actual form, preserving focus and drafts. A transcript anchor keeps
+// its position so answered cards return to their original place in history.
+function scheduleDock(): void {
+  if (!dockWired) {
+    dockWired = true;
+    for (const event of ["paladin:session-selected", "paladin:sessions-changed"])
+      window.addEventListener(event, scheduleDock);
+  }
+  if (dockQueued) return;
+  dockQueued = true;
+  queueMicrotask(() => {
+    dockQueued = false;
+    const dock = document.getElementById("agentQuestionDock");
+    const messages = document.getElementById("messages");
+    if (!dock || !messages) return;
+    for (const [card, anchor] of pinned) {
+      if (!anchor.isConnected || card.dataset.session !== state.sessionId || card.dataset.state === "answered") {
+        anchor.replaceWith(card);
+        pinned.delete(card);
+      }
+    }
+    for (const card of Array.from(messages.querySelectorAll<HTMLElement>(".agent-q"))) {
+      if (card.dataset.session !== state.sessionId || card.dataset.state === "answered") continue;
+      const anchor = document.createElement("button");
+      anchor.type = "button";
+      anchor.className = "agent-q-anchor";
+      anchor.textContent = "Question waiting for your answer ↓";
+      anchor.addEventListener("click", () => {
+        (card as HTMLDetailsElement).open = true;
+        card.querySelector("summary")?.focus();
+      });
+      card.replaceWith(anchor);
+      pinned.set(card, anchor);
+      dock.append(card);
+    }
+    dock.hidden = dock.childElementCount === 0;
+  });
+}
 
 const key = (sessionId: string, callId: string): string => `${sessionId}\n${callId}`;
 
@@ -91,8 +134,8 @@ function pendingHtml(questions: Question[], draft: Draft[], busy: boolean): stri
     })
     .join("");
   return (
-    `<div class="agent-q-head"><span class="agent-q-mark" aria-hidden="true">?</span><span class="agent-q-title">${questions.length > 1 ? "Questions" : "Question"}</span>` +
-    `<span class="agent-q-state">${busy ? "sending…" : "waiting for you"}</span></div>` +
+    `<summary class="agent-q-head"><span class="agent-q-mark" aria-hidden="true">?</span><span class="agent-q-title">${questions.length > 1 ? "Questions" : "Question"}</span>` +
+    `<span class="agent-q-state">${busy ? "sending…" : "waiting for you"}</span></summary>` +
     `<div class="agent-q-items">${items}</div>` +
     `<div class="agent-q-actions"><button type="button" class="agent-q-send"${busy ? " disabled" : ""}>Send</button>` +
     `</div>`
@@ -110,17 +153,18 @@ function answeredHtml(questions: Question[], answers: Answer[]): string {
     })
     .join("");
   return (
-    `<div class="agent-q-head"><span class="agent-q-mark is-done" aria-hidden="true">✓</span><span class="agent-q-title">${questions.length > 1 ? "Questions answered" : "Question answered"}</span>` +
-    `<span class="agent-q-state">answered</span></div><div class="agent-q-items">${items}</div>`
+    `<summary class="agent-q-head"><span class="agent-q-mark is-done" aria-hidden="true">✓</span><span class="agent-q-title">${questions.length > 1 ? "Questions answered" : "Question answered"}</span>` +
+    `<span class="agent-q-state">answered</span></summary><div class="agent-q-items">${items}</div>`
   );
 }
 
 // createQuestionCard builds the card for a question call.
 export function createQuestionCard(sessionId: string, tool: ToolInfo): HTMLElement {
-  const card = document.createElement("div");
+  const card = document.createElement("details");
   card.className = "agent-q";
   card.dataset.call = tool.id;
   card.dataset.session = sessionId;
+  card.addEventListener("toggle", () => expanded.set(key(sessionId, tool.id), card.open));
   paintQuestionCard(card, tool);
   card.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
@@ -155,14 +199,20 @@ export function paintQuestionCard(card: HTMLElement, tool: ToolInfo): void {
   const questions = parseQuestions(tool.arguments);
   const answers = answersOf(tool.result) ?? settled.get(id) ?? null;
   if (answers) {
+    const newlyAnswered = card.dataset.state !== "answered";
     card.dataset.state = "answered";
     card.innerHTML = answeredHtml(questions, answers);
+    (card as HTMLDetailsElement).open = newlyAnswered ? false : (expanded.get(id) ?? false);
+    if (newlyAnswered) expanded.set(id, false);
+    scheduleDock();
     return;
   }
   const busy = card.dataset.state === "sending";
   card.dataset.state = busy ? "sending" : "pending";
   card.innerHTML = pendingHtml(questions, draftFor(id, questions), busy);
+  (card as HTMLDetailsElement).open = expanded.get(id) ?? true;
   refreshSend(card, questions, draftFor(id, questions));
+  scheduleDock();
 }
 
 function questionsOf(card: HTMLElement, sessionId: string, callId: string): { questions: Question[]; draft: Draft[] } {
@@ -233,8 +283,13 @@ async function send(card: HTMLElement, sessionId: string, callId: string): Promi
     });
     settled.set(key(sessionId, callId), answers);
     drafts.delete(key(sessionId, callId));
-    card.dataset.state = "answered";
-    card.innerHTML = answeredHtml(questions, answers);
+    paintQuestionCard(card, {
+      id: callId,
+      name: "agent_question",
+      arguments: card.dataset.args ?? "{}",
+      result: JSON.stringify({ status: "answered", answers }),
+      status: "ok",
+    });
     // The live view learns about the turn the answer started (or joined).
     window.dispatchEvent(new CustomEvent("paladin:turn-submitted", { detail: info }));
   } catch (error) {

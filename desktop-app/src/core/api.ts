@@ -370,8 +370,8 @@ export function getPrompt(): Promise<AgentPrompt> {
 export function suggestPrompt(request: {
   systemPrompt: string;
   instruction: string;
-  provider?: string;
-  model?: string;
+  provider?: string | undefined;
+  model?: string | undefined;
 }): Promise<AgentPrompt> {
   return invoke<AgentPrompt>("suggestPrompt", request);
 }
@@ -470,7 +470,7 @@ export type SubmitArgs = {
   // command names a prompt command (/review, /init…) expanded by the
   // sidecar; message carries its arguments.
   command?: string | null;
-  mode?: "build" | "plan";
+  mode?: "build" | "plan" | undefined;
   compact?: boolean;
   attachmentIds?: string[];
   taggedPaths?: string[];

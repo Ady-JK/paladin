@@ -378,3 +378,57 @@
 .agent-q-item + .agent-q-item {
   margin-top: 1rem;
 }
+
+/* Keep pending questions accessible while the transcript scrolls. */
+#agentQuestionDock {
+  max-height: min(45vh, 420px);
+  overflow-y: auto;
+  margin-bottom: 8px;
+  overscroll-behavior: contain;
+}
+#agentQuestionDock .agent-q + .agent-q {
+  margin-top: 8px;
+}
+.agent-q > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.agent-q > summary::-webkit-details-marker {
+  display: none;
+}
+.agent-q > summary::after {
+  content: "Show";
+  margin-left: 8px;
+  font-size: 12px;
+}
+.agent-q[open] > summary::after {
+  content: "Hide";
+}
+.agent-q:not([open]) > summary {
+  margin-bottom: 0;
+}
+.agent-q > summary:focus-visible,
+.agent-q-anchor:focus-visible {
+  outline: 2px solid var(--color-violet-500);
+  outline-offset: 4px;
+}
+.agent-q-anchor {
+  color: var(--color-slate-500);
+  text-align: left;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 8px 0;
+}
+.ask-panel.is-collapsed .question-head {
+  margin-bottom: 0;
+}
+[data-ask="collapse"] {
+  margin-left: auto;
+  margin-right: 16px;
+  font-size: 12px;
+  cursor: pointer;
+}
+[data-ask="collapse"]:focus-visible {
+  outline: 2px solid var(--color-violet-500);
+  outline-offset: 4px;
+}

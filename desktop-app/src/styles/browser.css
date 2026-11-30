@@ -327,3 +327,98 @@
   z-index: 60;
   top: auto;
 }
+
+.browser-pages,
+.browser-tools {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  overflow-x: auto;
+  font-size: 12px;
+  border-bottom: 1px solid var(--color-slate-300);
+}
+.dark .browser-pages,
+.dark .browser-tools {
+  border-color: var(--color-slate-700);
+}
+.browser-page {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 4px;
+  align-items: center;
+}
+.browser-page [role="tab"] {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.browser-page [aria-selected="true"] {
+  color: var(--color-accent-500);
+}
+.browser-pages button,
+.browser-tools button,
+.browser-toolbar [data-browser-action],
+.browser-dialog button {
+  padding: 4px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.browser-tools button[aria-pressed="true"] {
+  background: var(--color-slate-700);
+  color: var(--color-slate-100);
+}
+.browser-pages button:hover,
+.browser-tools button:hover,
+.browser-toolbar [data-browser-action]:hover,
+.browser-dialog button:hover,
+.browser-page:has([aria-selected="true"]) {
+  background: rgb(128 128 128 / 0.12);
+}
+.pane-browser button:focus-visible,
+.browser-viewport:focus-visible,
+.browser-dialog input:focus-visible {
+  outline: 2px solid var(--color-accent-500);
+  outline-offset: 2px;
+}
+.browser-diagnostics {
+  max-height: 160px;
+  flex-shrink: 0;
+  overflow: auto;
+  padding: 8px;
+  font-size: 11px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  border-bottom: 1px solid rgb(128 128 128 / 0.2);
+}
+.browser-diagnostics h4 {
+  margin: 4px 0;
+  font-family: var(--font-sans, sans-serif);
+  font-weight: 600;
+}
+.browser-diagnostic-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid rgb(128 128 128 / 0.12);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.browser-diagnostic-row > :first-child,
+.browser-diagnostic-empty {
+  color: var(--color-slate-500);
+}
+.browser-dialog {
+  flex-shrink: 0;
+  padding: 8px;
+  border-bottom: 1px solid var(--color-slate-400);
+  font-size: 12px;
+}
+.browser-dialog input {
+  width: 100%;
+  border: 1px solid var(--color-slate-400);
+  padding: 6px;
+  margin: 8px 0;
+}

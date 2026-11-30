@@ -8,6 +8,7 @@ import type { CompactionInfo, RetryInfo, Turn } from "../core/types";
 import * as api from "../core/api";
 import { toast } from "../ui/toast";
 import { openLocalBrowserURL, openWebTab } from "./sidePane";
+import { TranscriptFollow } from "./transcriptFollow";
 
 // scrollToBottom puts the newest row in view. The rows it just built may
 // not be laid out yet: heavy Markdown (tables, code blocks) can grow the
@@ -17,7 +18,7 @@ import { openLocalBrowserURL, openWebTab } from "./sidePane";
 // way the assignment alone lands the conversation above its newest row, so
 // follow the view while it is still growing and keep it at the end.
 export function scrollToBottom(): void {
-  pinned = true;
+  follow.pin();
   keepAtEnd();
   updateJumpLatest();
 }
@@ -42,7 +43,7 @@ function watchBottomLayout(): void {
   if (bottomObserver || typeof ResizeObserver === "undefined") return;
   bottomObserver = new ResizeObserver(() => {
     updateJumpLatest();
-    if (pinned && chatViewEl.clientHeight > 0) followTail();
+    if (follow.following && chatViewEl.clientHeight > 0) followTail();
   });
   bottomObserver.observe(chatViewEl);
   bottomObserver.observe(messagesEl);
@@ -188,7 +189,7 @@ export function mountLinkCards(target: HTMLElement, text: string): void {
 // addTurn appends one message row. Codex-style split: user bubbles dock
 // right, agent text docks left, errors read left in red. No names or
 // avatars — the side alone says who is talking.
-export type TurnOpts = { skill?: string | null; index?: number; revertable?: boolean };
+export type TurnOpts = { skill?: string | null; index?: number | undefined; revertable?: boolean };
 
 export function addTurn(
   role: Turn["role"],
@@ -262,7 +263,13 @@ export function createTurn(
 const PIN_GAP_PX = 96;
 // scrollTop is fractional, while scrollHeight/clientHeight are rounded.
 const BOTTOM_EPSILON_PX = 1;
-let pinned = true;
+const follow = new TranscriptFollow(
+  (callback) => requestAnimationFrame(callback),
+  () => {
+    updateJumpLatest();
+    if (follow.following) followTail();
+  },
+);
 let lastTop = 0;
 let lastHeight = 0;
 let lastClientHeight = 0;
@@ -282,11 +289,11 @@ function rememberScroll(): void {
 }
 
 export function followTail(): void {
-  if (!pinned || scrollQueued) return;
+  if (!follow.following || scrollQueued) return;
   scrollQueued = true;
   requestAnimationFrame(() => {
     scrollQueued = false;
-    if (pinned) keepAtEnd();
+    if (follow.following) keepAtEnd();
   });
 }
 
@@ -318,7 +325,7 @@ export function initChatFollow(): void {
         chatViewEl.scrollTop > 0 &&
         !nestedScroll(event.target, event.deltaY)
       )
-        unpin();
+        follow.leaveOnInput(event);
     },
     { passive: true },
   );
@@ -336,7 +343,7 @@ export function initChatFollow(): void {
       if (y === undefined || touchY === null) return;
       const deltaY = touchY - y;
       if (!event.defaultPrevented && deltaY < 0 && chatViewEl.scrollTop > 0 && !nestedScroll(event.target, deltaY))
-        unpin();
+        follow.leaveOnInput(event);
       touchY = y;
     },
     { passive: true },
@@ -370,15 +377,15 @@ function onScroll(): void {
   if (!layoutChanged && top < lastTop && gap > BOTTOM_EPSILON_PX) {
     unpin();
   } else if (gap <= BOTTOM_EPSILON_PX || (!layoutChanged && top > lastTop && gap < PIN_GAP_PX)) {
-    pinned = true;
+    follow.pin();
   }
   rememberScroll();
-  if (layoutChanged && pinned) followTail();
+  if (layoutChanged && follow.following) followTail();
   updateJumpLatest();
 }
 
 function unpin(): void {
-  pinned = false;
+  follow.unpin();
   updateJumpLatest();
 }
 
@@ -389,7 +396,7 @@ export function unpinFollow(): void {
 }
 
 function updateJumpLatest(): void {
-  jumpLatestEl.hidden = pinned || chatViewEl.clientHeight === 0 || bottomGap() <= BOTTOM_EPSILON_PX;
+  jumpLatestEl.hidden = follow.following || chatViewEl.clientHeight === 0 || bottomGap() <= BOTTOM_EPSILON_PX;
   updateJumpStart();
 }
 
@@ -419,7 +426,7 @@ export function setJumpStartBusy(busy: boolean): void {
 // is more than a screen above them, painted or not. At the bottom it stays
 // away; while it is working it stays on screen until the view has arrived.
 function updateJumpStart(): void {
-  const scrolledUp = !pinned && bottomGap() > BOTTOM_EPSILON_PX;
+  const scrolledUp = !follow.following && bottomGap() > BOTTOM_EPSILON_PX;
   const moreToReach = moreAbove || chatViewEl.scrollTop > chatViewEl.clientHeight;
   jumpStartEl.hidden = chatViewEl.clientHeight === 0 || !(jumpStartBusy || (scrolledUp && moreToReach));
 }

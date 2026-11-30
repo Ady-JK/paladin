@@ -138,7 +138,7 @@ export type SubagentLink = {
   task?: string;
   forkTurns?: string;
   status: AgentStatus;
-  error?: string;
+  error?: string | undefined;
   // completionId names the latest result; see PROTOCOL.md Subagents.
   completionId?: string;
   updatedAt: number;
@@ -863,7 +863,7 @@ export type MCPServerStatus = {
   transport: string;
   state: MCPState;
   error?: string;
-  shadowed?: boolean;
+  shadowed?: boolean | undefined;
   tools: MCPToolStatus[];
   server?: { name: string; version?: string } | null;
   stderr?: string;
@@ -981,7 +981,7 @@ export type CustomItem = {
   kind: "text" | "command" | "skill" | "json";
   vars?: string[];
   customized: boolean;
-  enabled?: boolean;
+  enabled?: boolean | undefined;
 };
 
 // CustomState is one item with its current and default text.

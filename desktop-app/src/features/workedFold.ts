@@ -12,7 +12,7 @@ const FOLD_CLASS = "worked-fold";
 
 // KEEP are what the agent produced on purpose: they stay in the open, in
 // their place, rather than hiding inside the fold.
-const KEEP = ".findings-card, .visual-card, .agent-q, .steer-bubble, .generated-image";
+const KEEP = ".findings-card, .visual-card, .agent-q, .agent-q-anchor, .steer-bubble, .generated-image";
 
 // Decorations and generated images may follow the final reply (image calls
 // can complete late). Other trailing work means the text was commentary.

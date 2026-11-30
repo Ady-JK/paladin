@@ -273,7 +273,10 @@ async function routeCodexSlash(parsed: { trimmed: string; name: string; rest: st
       addTurn("agent", slashHelp());
       return "local";
   }
-  if (CODEX_AGENT_COMMANDS.has(name) && !needSession(`use /${name}`)) return "local";
+  // A goal can be the first message: chat.send opens the session and the core
+  // creates its Codex thread before setting the objective.
+  const startsSession = state.harness === "codex" && name === "goal";
+  if (CODEX_AGENT_COMMANDS.has(name) && !startsSession && !needSession(`use /${name}`)) return "local";
   inputEl.value = "";
   return { message: trimmed, display: trimmed };
 }

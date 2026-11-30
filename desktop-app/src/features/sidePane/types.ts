@@ -29,6 +29,9 @@ export type AgentTab = {
 
 export type BrowserTab = {
   kind: "browser";
+  pages?: { id: string; title: string; url: string; active: boolean }[] | undefined;
+  control?: "agent" | "user" | undefined;
+  dialog?: { type: string; message: string; defaultValue: string } | null;
   key: string;
   sessionId: string;
   title: string;
