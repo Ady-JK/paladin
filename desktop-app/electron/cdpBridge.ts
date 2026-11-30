@@ -52,6 +52,7 @@ export class DebuggerHub {
   private readonly byContents = new Map<WebContents, Target>();
   // Child sessions (iframes, workers) a page announced, by owner.
   private readonly children = new Map<string, Target>();
+  private readonly waiting = new Set<string>();
   private readonly transports = new Set<HubTransport>();
   private nextSession = 0;
 
@@ -103,7 +104,11 @@ export class DebuggerHub {
     if (!target) return;
     this.byContents.delete(contents);
     this.targets.delete(target.targetId);
-    for (const [id, owner] of this.children) if (owner === target) this.children.delete(id);
+    for (const [id, owner] of this.children)
+      if (owner === target) {
+        this.children.delete(id);
+        this.waiting.delete(id);
+      }
     for (const transport of this.transports) transport.retire(target);
     try {
       contents.debugger.removeListener("message", target.listeners.message as never);
@@ -142,13 +147,35 @@ export class DebuggerHub {
     return this.children.get(sessionId);
   }
 
+  /** @internal */
+  resumeChild(sessionId: string): boolean {
+    return this.waiting.delete(sessionId);
+  }
+
   private fromPage(target: Target, method: string, params: Json, sessionId: string): void {
     if (method === "Target.attachedToTarget" && typeof params?.sessionId === "string") {
+      const info = params.targetInfo as Json | undefined;
+      if (info?.type === "page") {
+        // A popup is registered as its own guarded page by BrowserManager.
+        // It must not be treated as a worker of its opener, nor left paused
+        // while Chromium waits for the window.open handshake to complete.
+        const id = params.sessionId;
+        const resume =
+          params.waitingForDebugger === true
+            ? target.contents.debugger.sendCommand("Runtime.runIfWaitingForDebugger", {}, id)
+            : Promise.resolve();
+        void resume
+          .then(() => target.contents.debugger.sendCommand("Target.detachFromTarget", { sessionId: id }))
+          .catch(() => undefined);
+        return;
+      }
       this.children.set(params.sessionId, target);
+      if (params.waitingForDebugger === true) this.waiting.add(params.sessionId);
     }
     for (const transport of this.transports) transport.event(target, method, params, sessionId);
     if (method === "Target.detachedFromTarget" && typeof params?.sessionId === "string") {
       this.children.delete(params.sessionId);
+      this.waiting.delete(params.sessionId);
     }
   }
 }
@@ -252,9 +279,10 @@ export class HubTransport implements CdpTransport {
   }
 
   private async pageCommand(page: Target, method: string, params: Json, childSession?: string): Promise<unknown> {
-    // Pages are announced as not waiting for a debugger, so there is nothing
-    // to resume; Electron's debugger does not implement the call.
-    if (method === "Runtime.runIfWaitingForDebugger") return {};
+    // Registered pages already run; paused iframe/worker sessions must resume
+    // through their owner's debugger rather than remaining stuck at creation.
+    if (method === "Runtime.runIfWaitingForDebugger" && (!childSession || !this.hub.resumeChild(childSession)))
+      return {};
     return page.contents.debugger.sendCommand(method, params, childSession);
   }
 
