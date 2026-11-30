@@ -93,17 +93,20 @@ type ShellResponse struct {
 	Note *string `json:"note,omitempty"`
 }
 
-// procTracker attributes shell children to their session for the
-// resources RPC; tests swap it.
-var procTracker = procstat.Default
-
 type ShellTool struct {
 	inner    *shellJobs
 	observer JobObserver
+	tracker  *procstat.Tracker
 }
 
 func NewShellTool() *ShellTool {
-	return &ShellTool{inner: &shellJobs{byID: map[string]*job{}}}
+	// Resource reporting reads the process-wide tracker. Keep production
+	// shell instances on that shared owner while tests can inject their own.
+	return newShellTool(procstat.Default)
+}
+
+func newShellTool(tracker *procstat.Tracker) *ShellTool {
+	return &ShellTool{inner: &shellJobs{byID: map[string]*job{}}, tracker: tracker}
 }
 
 // runSync starts the command as a job and waits up to

@@ -58,9 +58,11 @@ type Hit struct {
 type Index struct {
 	path string
 
-	mu        sync.Mutex
-	refreshMu sync.Mutex
-	db        *sql.DB
+	mu sync.Mutex
+	db *sql.DB
+
+	refreshOnce sync.Once
+	refreshing  chan struct{}
 }
 
 // Path is the index file for one data dir.
@@ -98,11 +100,17 @@ func (i *Index) connect() error {
 		_ = db.Close()
 		return fmt.Errorf("io: session index unusable: %w", err)
 	}
+	if err := ensureSchema(db); err != nil {
+		// Preserve the schema failure that triggers cache repair; the failed
+		// acquisition still owns and must release this pool before retrying.
+		_ = db.Close()
+		return err
+	}
 	i.db = db
-	return i.ensureSchema()
+	return nil
 }
 
-func (i *Index) ensureSchema() error {
+func ensureSchema(db *sql.DB) error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
 		`CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(
@@ -118,19 +126,19 @@ func (i *Index) ensureSchema() error {
 		)`,
 	}
 	for _, stmt := range stmts {
-		if _, err := i.db.Exec(stmt); err != nil {
+		if _, err := db.Exec(stmt); err != nil {
 			return fmt.Errorf("io: session index schema: %w", err)
 		}
 	}
 	var have string
-	_ = i.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema'`).Scan(&have)
+	_ = db.QueryRow(`SELECT value FROM meta WHERE key = 'schema'`).Scan(&have)
 	if have == fmt.Sprint(SchemaVersion) {
 		return nil
 	}
-	if _, err := i.db.Exec(`DELETE FROM docs`); err != nil {
+	if _, err := db.Exec(`DELETE FROM docs`); err != nil {
 		return fmt.Errorf("io: session index reset: %w", err)
 	}
-	if _, err := i.db.Exec(`INSERT INTO meta(key, value) VALUES('schema', ?)
+	if _, err := db.Exec(`INSERT INTO meta(key, value) VALUES('schema', ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, fmt.Sprint(SchemaVersion)); err != nil {
 		return fmt.Errorf("io: session index version: %w", err)
 	}

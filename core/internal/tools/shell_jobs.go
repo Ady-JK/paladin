@@ -143,7 +143,7 @@ func (s *ShellTool) startJob(cmd, dir, owner, callID string, notify, candidate b
 		event.PID = childPID
 		s.observer.JobSpawned(event)
 	}
-	untrack := procTracker.Track(owner, childPID)
+	untrack := s.tracker.Track(owner, childPID)
 	j := &job{
 		id: id, command: cmd, log: logPath, workspace: dir, sessionDir: sessionDir,
 		status: JobRunning, notify: notify, notifyCallID: callID, owner: owner,

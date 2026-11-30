@@ -30,14 +30,29 @@ type Source struct {
 	DataDir string
 }
 
+// Initialize without the database mutex: an operation holding that mutex
+// must not prevent another caller from cancelling refresh admission.
+func (i *Index) refreshGate() chan struct{} {
+	i.refreshOnce.Do(func() { i.refreshing = make(chan struct{}, 1) })
+	return i.refreshing
+}
+
 // Refresh reindexes every session under source.DataDir whose transcript
 // changed since it was last indexed, and drops rows for deleted sessions.
 // It returns how many sessions it wrote.
 func (i *Index) Refresh(ctx context.Context, source Source) (int, error) {
-	i.refreshMu.Lock()
-	defer i.refreshMu.Unlock()
 	if source.Store == nil || source.DataDir == "" {
 		return 0, nil
+	}
+	gate := i.refreshGate()
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case gate <- struct{}{}:
+	}
+	defer func() { <-gate }()
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	sessions, err := findSessions(ctx, source.DataDir)
 	if err != nil {
