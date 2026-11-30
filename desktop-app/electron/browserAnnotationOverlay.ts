@@ -75,7 +75,7 @@ export function renderBrowserAnnotationOverlay(input: { notes: BrowserAnnotation
   for (const note of current) {
     const mark = document.createElement("div");
     mark.className = "mark";
-    mark.style.setProperty("--mark", colors[note.color % colors.length]);
+    mark.style.setProperty("--mark", colors[note.color % colors.length] ?? null);
     const badge = document.createElement("button");
     badge.className = "badge";
     badge.type = "button";
@@ -93,7 +93,7 @@ export function renderBrowserAnnotationOverlay(input: { notes: BrowserAnnotation
       closeCard();
       const editor = document.createElement("div");
       editor.className = "card";
-      editor.style.setProperty("--mark", colors[note.color % colors.length]);
+      editor.style.setProperty("--mark", colors[note.color % colors.length] ?? null);
       const head = document.createElement("div");
       head.className = "head";
       const dot = document.createElement("span");

@@ -23,12 +23,12 @@ type EgressOptions = {
   // allowPrivate is the user's "Private and internal networks" switch.
   allowPrivate: () => boolean;
   // lookup resolves a name; tests and the smoke replace it.
-  lookup?: Lookup;
+  lookup?: Lookup | undefined;
   // trusted names skip the address check: the smoke's fixture sites,
   // which stand in for public sites on the loopback server.
-  trusted?: ReadonlySet<string>;
+  trusted?: ReadonlySet<string> | undefined;
   // The agent browser must not reach Chromium's debugging endpoint.
-  protectedPort?: () => number;
+  protectedPort?: (() => number) | undefined;
 };
 
 const LOOKUP_TIMEOUT_MS = 10_000;
@@ -103,8 +103,11 @@ function systemLookup(host: string): Promise<Resolved[]> {
 // so the connection cannot resolve the name a second time.
 function pinned(addresses: Resolved[]): LookupFunction {
   return (_hostname, options, callback) => {
+    const first = addresses[0];
     if (options.all) callback(null, addresses);
-    else callback(null, addresses[0].address, addresses[0].family);
+    // Decisions are only made for a nonempty list, so this guards the type.
+    else if (first) callback(null, first.address, first.family);
+    else callback(new Error("no checked address to connect to"), "", 4);
   };
 }
 
@@ -123,18 +126,21 @@ const HOP_BY_HOP = new Set([
 
 function forwardable(raw: string[]): Record<string, string | string[]> {
   const named = new Set<string>();
-  for (let i = 0; i < raw.length; i += 2) {
-    if (raw[i].toLowerCase() === "connection") {
-      for (const token of raw[i + 1].split(",")) named.add(token.trim().toLowerCase());
+  // rawHeaders alternates names and values; an unpaired trailing name has no value to forward.
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    if (raw[i]?.toLowerCase() === "connection") {
+      for (const token of (raw[i + 1] ?? "").split(",")) named.add(token.trim().toLowerCase());
     }
   }
   const out: Record<string, string | string[]> = Object.create(null) as Record<string, string | string[]>;
-  for (let i = 0; i < raw.length; i += 2) {
+  for (let i = 0; i + 1 < raw.length; i += 2) {
     const key = raw[i];
+    const value = raw[i + 1];
+    if (key === undefined || value === undefined) continue;
     const lower = key.toLowerCase();
     if (HOP_BY_HOP.has(lower) || named.has(lower)) continue;
     const prev = out[key];
-    out[key] = prev === undefined ? raw[i + 1] : [...(Array.isArray(prev) ? prev : [prev]), raw[i + 1]];
+    out[key] = prev === undefined ? value : [...(Array.isArray(prev) ? prev : [prev]), value];
   }
   return out;
 }
@@ -142,10 +148,11 @@ function forwardable(raw: string[]): Record<string, string | string[]> {
 // connectTarget parses CONNECT's host:port.
 function connectTarget(raw: string): { host: string; port: number } | null {
   const m = /^(\[[0-9a-fA-F:.]+\]|[^\s:/[\]]+):(\d{1,5})$/.exec(raw);
-  if (!m) return null;
-  const port = Number(m[2]);
+  const [, host, portText] = m ?? [];
+  if (host === undefined || portText === undefined) return null;
+  const port = Number(portText);
   if (port < 1 || port > 65535) return null;
-  return { host: bare(m[1]), port };
+  return { host: bare(host), port };
 }
 
 // EgressGuard is one session browser's proxy.

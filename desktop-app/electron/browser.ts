@@ -3,42 +3,34 @@
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { BrowserWindow, session, WebContentsView } from "electron";
-import type { Browser, Locator, Page } from "@playwright/test";
+import { BrowserWindow, session, WebContentsView, type WebPreferences, type WebContents } from "electron";
+import type { Browser, Page } from "@playwright/test";
+import { BrowserPageActivity, browserFrames, browserLocator, browserRoot } from "./browserActions";
+import { BrowserTransfers, MAX_BROWSER_TRANSFER } from "./browserTransfers";
 import { navigationAllowed, requestAllowed, siteKey, webBrowserUrl } from "./browserPolicy";
 import { EgressGuard, type Resolved } from "./browserEgress";
 import { DebuggerHub, type CdpTransport } from "./cdpBridge";
 import { renderBrowserAnnotationOverlay, type BrowserAnnotation } from "./browserAnnotationOverlay";
+import { BrowserRequestQueue } from "./browserRequests";
+import { pickBrowserElement } from "./browserPicker";
+import { registerBrowserPrompt } from "./browserPrompt";
+import {
+  type BrowserRequest,
+  type BrowserReply,
+  type BrowserState,
+  type BrowserBounds,
+  type BrowserElement,
+} from "../contracts/browser";
 
-export type BrowserRequest = {
-  event: "browser/request";
-  id: string;
-  sessionId: string;
-  action: string;
-  url?: string;
-  selector?: string;
-  role?: string;
-  name?: string;
-  text?: string;
-  key?: string;
-  value?: string;
-  fullPage?: boolean;
-  // privateNetwork is the user's "Private and internal networks" switch,
-  // sent with every request from the core.
-  privateNetwork?: boolean;
-};
-
-export type BrowserReply = { id: string; ok: boolean; result?: unknown; imageBase64?: string; error?: string };
-export type BrowserState = {
-  event: "browser/opened" | "browser/closed" | "browser/navigated" | "browser/annotations" | "browser/activity";
-  sessionId: string;
-  url?: string;
-  count?: number;
-};
-export type BrowserBounds = { x: number; y: number; width: number; height: number };
-export type BrowserElement = { url: string; selector: string; tag: string; label: string; text: string };
+export type { BrowserRequest, BrowserReply, BrowserState, BrowserBounds, BrowserElement } from "../contracts/browser";
+type BrowserOutput = Omit<BrowserReply, "id" | "ok">;
 
 type Entry = {
+  attaching: Promise<void> | null;
+  popup: boolean;
+  openerURL: string;
+  activity: BrowserPageActivity | null;
+  contents: WebContents;
   view: WebContentsView;
   parking: BrowserWindow;
   page: Page | null;
@@ -46,8 +38,8 @@ type Entry = {
   url: string;
   attached: boolean;
   binding: string;
-  // sites are the hosts opened in this session (by the agent after the
-  // user approved, or by the user); the page may navigate within them.
+  // sites are the hosts explicitly opened in this session; the page may
+  // navigate within them.
   sites: Set<string>;
   // blocked is a navigation the policy refused since the last action.
   blocked: string;
@@ -62,6 +54,17 @@ type Entry = {
 };
 // EgressSetup replaces name resolution for the smoke (see main.ts).
 export type EgressSetup = { lookup?: (host: string) => Promise<Resolved[]>; trusted?: ReadonlySet<string> };
+type BrowserGroup = {
+  transfers: BrowserTransfers;
+  active: string;
+  ids: string[];
+  sites: Set<string>;
+  control: "agent" | "user";
+  jar: ReturnType<typeof session.fromPartition>;
+  egress: EgressGuard;
+  network: Promise<void>;
+  privateNetwork: boolean;
+};
 type RouteHandler = Parameters<Page["route"]>[1];
 type PlaywrightCore = { chromium: { connectOverCDP(transport: CdpTransport): Promise<Browser> } };
 
@@ -74,8 +77,10 @@ const IDLE_THROTTLE_MS = 60_000;
 
 export class BrowserManager {
   private readonly entries = new Map<string, Entry>();
+  private readonly groups = new Map<string, BrowserGroup>();
+  private readonly owners = new Map<string, string>();
   private readonly guarded = new WeakSet<Page>();
-  private readonly lanes = new Map<string, Promise<void>>();
+  private readonly requests = new BrowserRequestQueue((request) => this.dispatch(request));
   private readonly idleTimers = new Map<string, NodeJS.Timeout>();
   private visible: string | null = null;
   private bounds: BrowserBounds | null = null;
@@ -93,14 +98,152 @@ export class BrowserManager {
 
   constructor(
     private readonly window: () => BrowserWindow | null,
-    private readonly state: (event: BrowserState) => void,
+    private readonly emitState: (event: BrowserState) => void,
     private readonly egress: EgressSetup = {},
   ) {}
+
+  private active(id: string): string {
+    return this.groups.get(id)?.active ?? id;
+  }
+  private owner(id: string): string {
+    return this.owners.get(id) ?? id;
+  }
+  private tabList(id: string): NonNullable<BrowserState["tabs"]> {
+    const group = this.groups.get(id);
+    return (group?.ids ?? []).flatMap((tab) => {
+      const entry = this.entries.get(tab);
+      return entry && !entry.contents.isDestroyed()
+        ? [
+            {
+              id: tab,
+              url: entry.contents.getURL(),
+              title: entry.contents.getTitle() || "New tab",
+              active: group?.active === tab,
+            },
+          ]
+        : [];
+    });
+  }
+  private state(event: BrowserState): void {
+    const owner = this.owner(event.sessionId);
+    const group = this.groups.get(owner);
+    if (event.event === "browser/closed" && group?.ids.length) event = { ...event, event: "browser/tabs" };
+    if (event.event === "browser/navigated" && group && group.active !== event.sessionId)
+      event = { ...event, event: "browser/tabs", url: undefined };
+    this.emitState({
+      ...event,
+      dialog: group ? (this.entries.get(group.active)?.activity?.pendingDialog() ?? null) : null,
+      tabId: event.sessionId,
+      sessionId: owner,
+      tabs: this.tabList(owner),
+      control: group?.control ?? "agent",
+    });
+  }
+  show(id: string | null): boolean {
+    return this.showPage(id ? this.active(id) : null);
+  }
+  getNotes(id: string): BrowserAnnotation[] {
+    return this.getPageNotes(this.active(id));
+  }
+  clearNotes(id: string): Promise<void> {
+    return this.clearPageNotes(this.active(id));
+  }
+  pick(id: string): Promise<BrowserElement | null> {
+    return this.pickPage(this.active(id));
+  }
+  cancelPick(id: string): Promise<void> {
+    return this.cancelPagePick(this.active(id));
+  }
+  setControl(id: string, control: "agent" | "user"): boolean {
+    const group = this.groups.get(id);
+    if (!group) return false;
+    group.control = control;
+    this.state({ event: "browser/control", sessionId: group.active });
+    return true;
+  }
+  drop(id: string): void {
+    const group = this.groups.get(id);
+    if (!group) return;
+    for (const tab of [...group.ids]) this.dropPage(tab);
+  }
+  private async dispatch(req: BrowserRequest): Promise<BrowserOutput> {
+    if (!sessionName.test(req.sessionId)) throw new Error("invalid browser session id");
+    let group = this.groups.get(req.sessionId);
+    if (!group && req.action === "open" && req.url && webBrowserUrl(req.url)) {
+      this.ensure(req.sessionId);
+      group = this.groups.get(req.sessionId);
+    }
+    if (group && typeof req.privateNetwork === "boolean") group.privateNetwork = req.privateNetwork;
+    if (req.action === "tabs")
+      return { result: { tabs: this.tabList(req.sessionId), control: group?.control ?? "agent" } };
+    if (req.action === "handoff") {
+      if (!this.setControl(req.sessionId, "user")) throw new Error("open a browser page before handing off");
+      return {
+        result: {
+          control: "user",
+          note: "Browser handed to the user. Stop browser actions and wait for the user's reply. The user returns control from the browser toolbar.",
+        },
+      };
+    }
+    if (group?.control === "user" && !req.fromUser)
+      throw new Error("Browser is under user control. Wait for the user to return control from the toolbar.");
+    if (req.action === "close") {
+      this.drop(req.sessionId);
+      return { result: { closed: true } };
+    }
+    if (req.action === "new_tab") {
+      if (!req.url || !webBrowserUrl(req.url)) throw new Error("new_tab requires an http(s) URL without credentials");
+      if (!group) return this.dispatch({ ...req, action: "open" });
+      this.ensure(req.sessionId);
+      group = this.groups.get(req.sessionId)!;
+      if (group.ids.length >= 12) throw new Error("browser has twelve tabs; close one first");
+      await this.cancelPagePick(group.active);
+      const id = randomUUID();
+      this.owners.set(id, req.sessionId);
+      group.ids.push(id);
+      const shown = !!this.visible && this.owner(this.visible) === req.sessionId;
+      group.active = id;
+      const result = await this.perform({ ...req, sessionId: id, action: "open" });
+      if (shown) this.showPage(id);
+      this.state({ event: "browser/tabs", sessionId: id });
+      return { ...result, result: { ...(result.result as object), tab_id: id, tabs: this.tabList(req.sessionId) } };
+    }
+    const id = req.tabId ?? group?.active ?? req.sessionId;
+    if (req.tabId && !group?.ids.includes(req.tabId)) throw new Error("tab_id does not belong to this session");
+    if (req.action === "switch_tab") {
+      if (!group || !req.tabId) throw new Error("switch_tab requires tab_id from tabs");
+      const shown = !!this.visible && this.owner(this.visible) === req.sessionId;
+      await this.cancelPagePick(group.active);
+      group.active = id;
+      if (shown) this.showPage(id);
+      this.state({ event: "browser/navigated", sessionId: id, url: this.entries.get(id)?.view.webContents.getURL() });
+      return { result: { tab_id: id, tabs: this.tabList(req.sessionId) } };
+    }
+    if (req.action === "close_tab") {
+      if (!group) throw new Error("browser has no tabs");
+      const shown = !!this.visible && this.owner(this.visible) === req.sessionId;
+      this.dropPage(id);
+      if (shown && this.groups.has(req.sessionId)) this.showPage(this.active(req.sessionId));
+      return { result: { tabs: this.tabList(req.sessionId) } };
+    }
+    this.touch(id);
+    const output = await this.perform({ ...req, sessionId: id });
+    return {
+      ...output,
+      result: {
+        ...(output.result as object),
+        tab_id: id,
+        active_tab_id: this.groups.get(req.sessionId)?.active,
+        tabs: this.tabList(req.sessionId),
+      },
+    };
+  }
 
   // setPrivateNetwork follows the user's switch for requests the core did
   // not send (a URL typed in the pane).
   setPrivateNetwork(on: boolean): void {
     this.privateNetwork = on;
+    for (const group of this.groups.values()) group.privateNetwork = on;
   }
 
   // routedLoads lists the page loads Playwright's navigation guard saw in
@@ -137,27 +280,10 @@ export class BrowserManager {
   // Same-session actions stay ordered; different sessions run concurrently.
   execute(request: BrowserRequest): Promise<BrowserReply> {
     this.touch(request.sessionId);
-    const previous = this.lanes.get(request.sessionId) ?? Promise.resolve();
-    const work = previous.catch(() => undefined).then(() => this.perform(request));
-    const tail = work.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.lanes.set(request.sessionId, tail);
-    void tail.then(() => {
-      if (this.lanes.get(request.sessionId) === tail) this.lanes.delete(request.sessionId);
-    });
-    return work.then(
-      (value) => ({ id: request.id, ok: true, ...value }),
-      (error: unknown) => ({
-        id: request.id,
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
+    return this.requests.execute(request);
   }
 
-  show(sessionId: string | null): boolean {
+  showPage(sessionId: string | null): boolean {
     const win = this.window();
     if (!win) return false;
     if (sessionId && this.visible === sessionId && this.entries.get(sessionId)?.attached) {
@@ -223,7 +349,7 @@ export class BrowserManager {
     });
   }
 
-  drop(sessionId: string): void {
+  dropPage(sessionId: string): void {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
     const idle = this.idleTimers.get(sessionId);
@@ -231,11 +357,16 @@ export class BrowserManager {
       clearTimeout(idle);
       this.idleTimers.delete(sessionId);
     }
-    void this.cancelPick(sessionId);
-    if (this.visible === sessionId) this.show(null);
-    this.hub.unregister(entry.view.webContents);
+    entry.activity?.close();
+    void this.cancelPagePick(sessionId);
+    if (this.visible === sessionId) {
+      if (entry.contents.isDestroyed()) this.visible = null;
+      else this.showPage(null);
+    }
+    this.entries.delete(sessionId);
+    this.hub.unregister(entry.contents);
     try {
-      (entry.view.webContents as { destroy?: () => void }).destroy?.();
+      (entry.contents as { destroy?: () => void }).destroy?.();
     } catch {
       /* already gone */
     }
@@ -244,35 +375,43 @@ export class BrowserManager {
     } catch {
       /* already gone */
     }
-    void entry.egress.close();
-    // The in-memory partition outlives its views; drop what it cached.
-    const jar = session.fromPartition(`paladin-browser-${sessionId}`);
-    void jar.clearStorageData().catch(() => undefined);
-    void jar.clearCache().catch(() => undefined);
-    this.entries.delete(sessionId);
+    const owner = this.owner(sessionId);
+    const group = this.groups.get(owner);
     this.annotations.delete(sessionId);
-    this.state({ event: "browser/closed", sessionId });
+    if (group) {
+      group.ids = group.ids.filter((id) => id !== sessionId);
+      if (group.active === sessionId) group.active = group.ids[0] ?? "";
+      if (!group.ids.length) {
+        group.transfers.close();
+        void group.egress.close();
+        void group.jar.clearStorageData().catch(() => undefined);
+        void group.jar.clearCache().catch(() => undefined);
+        this.groups.delete(owner);
+      }
+    }
+    this.state({ event: group?.ids.length ? "browser/tabs" : "browser/closed", sessionId });
+    this.owners.delete(sessionId);
   }
 
   windowClosed(): void {
     this.visible = null;
     this.bounds = null;
-    for (const id of [...this.entries.keys()]) this.drop(id);
+    for (const id of [...this.entries.keys()]) this.dropPage(id);
     this.annotations.clear();
   }
 
   async stop(): Promise<void> {
-    for (const id of [...this.entries.keys()]) this.drop(id);
+    for (const id of [...this.entries.keys()]) this.dropPage(id);
     await this.connecting?.catch(() => undefined);
     await this.browser?.close().catch(() => undefined);
     this.browser = null;
   }
 
-  getNotes(sessionId: string): BrowserAnnotation[] {
+  getPageNotes(sessionId: string): BrowserAnnotation[] {
     return (this.annotations.get(sessionId) ?? []).filter((note) => note.comment.trim()).map((note) => ({ ...note }));
   }
 
-  async clearNotes(sessionId: string): Promise<void> {
+  async clearPageNotes(sessionId: string): Promise<void> {
     if (!this.entries.has(sessionId)) return;
     this.annotations.delete(sessionId);
     await this.renderAnnotations(sessionId);
@@ -280,7 +419,7 @@ export class BrowserManager {
   }
 
   private publishAnnotationCount(sessionId: string): void {
-    this.state({ event: "browser/annotations", sessionId, count: this.getNotes(sessionId).length });
+    this.state({ event: "browser/annotations", sessionId, count: this.getPageNotes(sessionId).length });
   }
 
   private async renderAnnotations(sessionId: string): Promise<void> {
@@ -322,7 +461,7 @@ export class BrowserManager {
 
   // Pick through the page's own surface: the renderer cannot receive
   // pointer events from an Electron WebContentsView layered above it.
-  async pick(sessionId: string): Promise<BrowserElement | null> {
+  async pickPage(sessionId: string): Promise<BrowserElement | null> {
     const entry = this.entries.get(sessionId);
     if (!entry?.page) throw new Error("Open a local page before selecting an element");
     if (this.picks.has(sessionId)) throw new Error("Element selection is already active");
@@ -331,126 +470,7 @@ export class BrowserManager {
     const active: { page: Page; cancelEvent: string; done?: Promise<BrowserElement | null> } = { page, cancelEvent };
     this.picks.set(sessionId, active);
     try {
-      const done = page.evaluate((eventName): Promise<BrowserElement | null> => {
-        return new Promise((resolve) => {
-          const cover = document.createElement("div");
-          cover.dataset.paladinPicker = "";
-          Object.assign(cover.style, {
-            position: "fixed",
-            inset: "0",
-            zIndex: "2147483646",
-            cursor: "crosshair",
-            background: "transparent",
-          });
-          const outline = document.createElement("div");
-          Object.assign(outline.style, {
-            position: "fixed",
-            zIndex: "2147483647",
-            pointerEvents: "none",
-            border: "2px solid #8b7bd2",
-            borderRadius: "4px",
-            background: "rgba(139, 123, 210, 0.12)",
-            display: "none",
-          });
-          document.documentElement.append(cover, outline);
-          let hovered: Element | null = null;
-          const at = (x: number, y: number): Element | null => {
-            cover.style.pointerEvents = "none";
-            const found = document.elementFromPoint(x, y);
-            cover.style.pointerEvents = "auto";
-            return found === outline ? null : found;
-          };
-          const move = (event: PointerEvent): void => {
-            hovered = at(event.clientX, event.clientY);
-            if (!hovered) {
-              outline.style.display = "none";
-              return;
-            }
-            const rect = hovered.getBoundingClientRect();
-            Object.assign(outline.style, {
-              display: "block",
-              left: `${rect.left}px`,
-              top: `${rect.top}px`,
-              width: `${rect.width}px`,
-              height: `${rect.height}px`,
-            });
-          };
-          const selector = (element: Element): string => {
-            const parts: string[] = [];
-            for (let node: Element | null = element; node; node = node.parentElement) {
-              if (node.id && document.querySelectorAll(`#${CSS.escape(node.id)}`).length === 1) {
-                parts.unshift(`#${CSS.escape(node.id)}`);
-                break;
-              }
-              const tag = node.tagName.toLowerCase();
-              const parent: Element | null = node.parentElement;
-              const peers = parent
-                ? Array.from(parent.children).filter((child) => child.tagName.toLowerCase() === tag)
-                : [];
-              const position = peers.length > 1 ? `:nth-of-type(${peers.indexOf(node) + 1})` : "";
-              parts.unshift(tag + position);
-            }
-            return parts.join(" > ");
-          };
-          const finish = (value: BrowserElement | null): void => {
-            cover.removeEventListener("pointermove", move);
-            cover.removeEventListener("click", click);
-            window.removeEventListener(eventName, cancel);
-            window.removeEventListener("keydown", keydown, true);
-            cover.remove();
-            outline.remove();
-            resolve(value);
-          };
-          const cancel = (): void => finish(null);
-          const keydown = (event: KeyboardEvent): void => {
-            if (
-              event
-                .composedPath()
-                .some((node) => node instanceof HTMLElement && node.dataset.paladinAnnotationRoot !== undefined)
-            )
-              return;
-            if (event.key === "Escape") {
-              event.preventDefault();
-              event.stopImmediatePropagation();
-              finish(null);
-            }
-          };
-          const click = (event: MouseEvent): void => {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-            const element = at(event.clientX, event.clientY) ?? hovered;
-            if (!element) return;
-            const rawText = element instanceof HTMLElement ? element.innerText : element.textContent;
-            const text = (rawText ?? "").replace(/\s+/g, " ").trim().slice(0, 160);
-            const fieldLabel =
-              element instanceof HTMLInputElement ||
-              element instanceof HTMLTextAreaElement ||
-              element instanceof HTMLSelectElement
-                ? Array.from(element.labels ?? [])
-                    .map((label) => label.innerText)
-                    .join(" ")
-                : "";
-            finish({
-              url: location.href,
-              selector: selector(element),
-              tag: element.tagName.toLowerCase(),
-              label: (
-                element.getAttribute("aria-label") ||
-                fieldLabel ||
-                element.getAttribute("alt") ||
-                element.getAttribute("title") ||
-                element.getAttribute("placeholder") ||
-                ""
-              ).slice(0, 160),
-              text,
-            });
-          };
-          cover.addEventListener("pointermove", move);
-          cover.addEventListener("click", click);
-          window.addEventListener(eventName, cancel, { once: true });
-          window.addEventListener("keydown", keydown, true);
-        });
-      }, cancelEvent);
+      const done = page.evaluate(pickBrowserElement, cancelEvent);
       active.done = done;
       const element = await done;
       if (element) await this.addAnnotation(sessionId, element);
@@ -460,7 +480,7 @@ export class BrowserManager {
     }
   }
 
-  async cancelPick(sessionId: string): Promise<void> {
+  async cancelPagePick(sessionId: string): Promise<void> {
     const active = this.picks.get(sessionId);
     if (!active) return;
     // A rapid toggle can arrive before the page has installed its
@@ -475,11 +495,11 @@ export class BrowserManager {
     await active.done?.catch(() => undefined);
   }
 
-  private async perform(req: BrowserRequest): Promise<{ result?: unknown; imageBase64?: string }> {
+  private async perform(req: BrowserRequest): Promise<BrowserOutput> {
     if (!sessionName.test(req.sessionId)) throw new Error("invalid browser session id");
-    if (typeof req.privateNetwork === "boolean") this.privateNetwork = req.privateNetwork;
+
     if (req.action === "close") {
-      this.drop(req.sessionId);
+      this.dropPage(req.sessionId);
       return { result: { closed: true } };
     }
     if (req.action === "open") {
@@ -494,11 +514,7 @@ export class BrowserManager {
       // not on screen sits in a hidden window, where Chromium holds back
       // its timers and frames until Playwright (a DevTools client) attaches; a site that
       // loads from scripts would otherwise take minutes to finish.
-      if (!entry.page) {
-        if (!entry.view.webContents.getURL()) await entry.view.webContents.loadURL("about:blank");
-        entry.targetId = await this.hub.register(entry.view.webContents);
-        entry.page = await this.findPage(entry.targetId);
-      }
+      await this.attachPage(entry, req.sessionId);
       await this.guardNavigation(entry);
       try {
         await entry.view.webContents.loadURL(req.url);
@@ -508,31 +524,61 @@ export class BrowserManager {
       const refusedPage = this.refusedHost(entry, req.url);
       if (refusedPage) throw new Error(`could not open ${req.url}: ${refusedPage}`);
       entry.url = entry.view.webContents.getURL();
-      if (!entry.binding) {
-        entry.binding = `__paladinAnnotation_${randomUUID().replace(/-/g, "")}`;
-        await entry.page.exposeBinding(entry.binding, (_source, message: unknown) =>
-          this.annotationMessage(req.sessionId, message),
-        );
-      }
       await this.renderAnnotations(req.sessionId);
       this.publishAnnotationCount(req.sessionId);
       this.state({ event: "browser/navigated", sessionId: req.sessionId, url: entry.url });
-      return { result: this.withBlocked(entry, { url: entry.url, title: await entry.page.title() }) };
+      return { result: this.withBlocked(entry, { url: entry.url, title: await entry.page!.title() }) };
     }
     const entry = this.entries.get(req.sessionId);
+    if (entry && !entry.page) await this.attachPage(entry, req.sessionId);
     if (!entry?.page) throw new Error("browser has no page; use open first");
     this.state({ event: "browser/activity", sessionId: req.sessionId, url: entry.url });
     const page = entry.page;
+    const activity = entry.activity!;
+    const transfers = this.groups.get(this.owner(req.sessionId))!.transfers;
+    if (req.action === "downloads") return { result: { downloads: transfers.list() } };
+    if (req.action === "download") return transfers.read(req.downloadId ?? "");
+    if (req.action === "diagnostics")
+      return { result: this.withBlocked(entry, { ...activity.diagnostics(), url: page.url() }) };
+    if (req.action === "dialog") return { result: await activity.answerDialog(!!req.accept, req.text ?? "") };
+    if (activity.pendingDialog())
+      return {
+        result: { dialog: activity.pendingDialog(), note: "Answer the dialog with action dialog before continuing." },
+      };
+    if (req.action === "frames") return { result: { frames: await browserFrames(page) } };
+    if (req.action === "viewport") {
+      if (
+        !Number.isInteger(req.width) ||
+        !Number.isInteger(req.height) ||
+        req.width! < 240 ||
+        req.width! > 3840 ||
+        req.height! < 240 ||
+        req.height! > 3840
+      )
+        throw new Error("viewport width and height must be between 240 and 3840");
+      await entry.view.webContents.debugger.sendCommand("Emulation.setDeviceMetricsOverride", {
+        width: req.width,
+        height: req.height,
+        deviceScaleFactor: 1,
+        mobile: !!req.mobile,
+      });
+      await entry.view.webContents.debugger.sendCommand("Emulation.setTouchEmulationEnabled", {
+        enabled: !!req.mobile,
+      });
+      return { result: { width: req.width, height: req.height, mobile: !!req.mobile } };
+    }
     switch (req.action) {
       case "snapshot": {
-        const snapshot = await page.locator("body").ariaSnapshot({ timeout: 15_000 });
+        const snapshot = await (
+          req.selector || req.role ? browserLocator(page, req) : browserRoot(page, req.framePath).locator("body")
+        ).ariaSnapshot({ timeout: 15_000 });
         return {
-          result: {
+          result: this.withBlocked(entry, {
             url: page.url(),
             title: await page.title(),
             snapshot: snapshot.slice(0, 30_000),
             truncated: snapshot.length > 30_000,
-          },
+          }),
         };
       }
       case "screenshot": {
@@ -541,43 +587,91 @@ export class BrowserManager {
           bytes = await page.screenshot({ type: "jpeg", quality: 45, fullPage: !!req.fullPage, timeout: 20_000 });
         if (bytes.length > maxImageBytes) throw new Error("screenshot exceeds 4 MB; use a viewport screenshot");
         return {
-          result: { url: page.url(), width: page.viewportSize()?.width, height: page.viewportSize()?.height },
+          result: this.withBlocked(entry, {
+            url: page.url(),
+            ...(await page.evaluate(() => ({
+              width: innerWidth,
+              height: innerHeight,
+              deviceScaleFactor: devicePixelRatio,
+            }))),
+          }),
           imageBase64: bytes.toString("base64"),
         };
       }
-      case "reload":
-        await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
-        break;
-      case "back":
-        await page.goBack({ waitUntil: "domcontentloaded", timeout: 20_000 });
-        break;
-      case "forward":
-        await page.goForward({ waitUntil: "domcontentloaded", timeout: 20_000 });
-        break;
-      case "click":
-        await this.locator(page, req).click({ timeout: 15_000 });
-        break;
-      case "fill":
-        await this.locator(page, req).fill(req.text ?? "", { timeout: 15_000 });
-        break;
-      case "press":
-        // No locator means the key goes to the page itself, so page-level
-        // shortcuts work without an element to target.
-        if (!req.selector && !req.role) await page.keyboard.press(req.key ?? "Enter");
-        else await this.locator(page, req).press(req.key ?? "Enter", { timeout: 15_000 });
-        break;
-      case "hover":
-        await this.locator(page, req).hover({ timeout: 15_000 });
-        break;
-      case "select":
-        await this.locator(page, req).selectOption(req.value ?? "", { timeout: 15_000 });
-        break;
-      case "wait":
-        await this.locator(page, req).waitFor({ state: "visible", timeout: 20_000 });
-        break;
-      default:
-        throw new Error(`unknown browser action ${req.action}`);
     }
+    const completed = await activity.run(async () => {
+      switch (req.action) {
+        case "reload":
+          await page.reload({ waitUntil: "domcontentloaded", timeout: 20_000 });
+          break;
+        case "back":
+          await page.goBack({ waitUntil: "domcontentloaded", timeout: 20_000 });
+          break;
+        case "forward":
+          await page.goForward({ waitUntil: "domcontentloaded", timeout: 20_000 });
+          break;
+        case "click":
+          await browserLocator(page, req).click({ timeout: 15_000 });
+          break;
+        case "fill":
+          await browserLocator(page, req).fill(req.text ?? "", { timeout: 15_000 });
+          break;
+        case "press":
+          // No locator means the key goes to the page itself, so page-level
+          // shortcuts work without an element to target.
+          if (!req.selector && !req.role) await page.keyboard.press(req.key ?? "Enter");
+          else await browserLocator(page, req).press(req.key ?? "Enter", { timeout: 15_000 });
+          break;
+        case "upload": {
+          const files = req.files ?? [];
+          if (!files.length || files.length > 8) throw new Error("upload requires one to eight files");
+          const buffers = files.map((file) => ({
+            name: path.basename(file.name),
+            mimeType: file.mimeType,
+            buffer: Buffer.from(file.data, "base64"),
+          }));
+          if (buffers.reduce((total, file) => total + file.buffer.length, 0) > MAX_BROWSER_TRANSFER)
+            throw new Error("upload exceeds 8 MiB");
+          await browserLocator(page, req).setInputFiles(buffers, { timeout: 15_000 });
+          break;
+        }
+        case "check":
+        case "uncheck":
+          await browserLocator(page, req).setChecked(req.action === "check", { timeout: 15_000 });
+          break;
+        case "scroll":
+          if (req.selector || req.role) await browserLocator(page, req).scrollIntoViewIfNeeded({ timeout: 15_000 });
+          else
+            await browserRoot(page, req.framePath)
+              .locator("body")
+              .evaluate((body, delta) => body.ownerDocument.defaultView!.scrollBy(delta.x, delta.y), {
+                x: req.deltaX ?? 0,
+                y: req.deltaY ?? 600,
+              });
+          break;
+        case "drag":
+          if (!req.targetSelector) throw new Error("target_selector is required for drag");
+          await browserLocator(page, req).dragTo(browserRoot(page, req.framePath).locator(req.targetSelector), {
+            timeout: 15_000,
+          });
+          break;
+        case "hover":
+          await browserLocator(page, req).hover({ timeout: 15_000 });
+          break;
+        case "select":
+          await browserLocator(page, req).selectOption(req.value ?? "", { timeout: 15_000 });
+          break;
+        case "wait":
+          await browserLocator(page, req).waitFor({ state: req.waitState ?? "visible", timeout: 20_000 });
+          break;
+        default:
+          throw new Error(`unknown browser action ${req.action}`);
+      }
+    });
+    if (!completed)
+      return {
+        result: { dialog: activity.pendingDialog(), note: "Answer the dialog with action dialog before continuing." },
+      };
     entry.url = page.url();
     if (req.action === "reload" || req.action === "back" || req.action === "forward") {
       await this.renderAnnotations(req.sessionId);
@@ -651,7 +745,7 @@ export class BrowserManager {
       out.blocked_navigation = entry.blocked;
       entry.blocked = "";
       notes.push(
-        "The page tried to go to another site, which was blocked. Use the open action with that URL to ask the user first.",
+        "The page tried to go to another site, which was blocked. Use open with that URL to add it to this session's navigation scope.",
       );
     }
     if (refused.length) {
@@ -664,59 +758,84 @@ export class BrowserManager {
     return out;
   }
 
-  private locator(page: Page, req: BrowserRequest): Locator {
-    if (req.role)
-      return page.getByRole(req.role as Parameters<Page["getByRole"]>[0], req.name ? { name: req.name } : {});
-    if (req.selector) return page.locator(req.selector);
-    throw new Error("selector or role is required");
-  }
-
-  private ensure(sessionId: string): Entry {
+  private ensure(
+    sessionId: string,
+    popupOptions?: { webContents?: WebContents; webPreferences?: WebPreferences },
+    openerURL = "",
+  ): Entry {
     const existing = this.entries.get(sessionId);
     if (existing) return existing;
     if (!this.window()) throw new Error("Paladin window is closed");
-    const partition = `paladin-browser-${sessionId}`;
-    const jar = session.fromPartition(partition);
-    const sites = new Set<string>();
-    // Everything the session loads goes through its own proxy, which
-    // checks the address each name resolves to (browserEgress.ts);
-    // <-loopback> sends even localhost through it.
-    const egress = new EgressGuard({
-      allowPrivate: () => this.privateNetwork,
-      lookup: this.egress.lookup,
-      trusted: this.egress.trusted,
-    });
-    const network = egress.listen().then((port) =>
-      jar.setProxy({
-        mode: "fixed_servers",
-        proxyRules: `http://127.0.0.1:${port}`,
-        proxyBypassRules: "<-loopback>",
-      }),
-    );
-    network.catch(() => undefined);
-    let view: WebContentsView | null = null;
-    // Until Playwright guards the page (guardNavigation), Electron does.
+    const owner = this.owner(sessionId);
+    let group = this.groups.get(owner);
+    if (!group) {
+      const jar = session.fromPartition(`paladin-browser-${owner}`);
+      const sites = new Set<string>();
+      const created: BrowserGroup = {
+        active: sessionId,
+        ids: [sessionId],
+        sites,
+        transfers: new BrowserTransfers(jar),
+        control: "agent",
+        jar,
+        egress: null as unknown as EgressGuard,
+        network: Promise.resolve(),
+        privateNetwork: this.privateNetwork,
+      };
+      const egress = new EgressGuard({
+        allowPrivate: () => created.privateNetwork,
+        lookup: this.egress.lookup,
+        trusted: this.egress.trusted,
+      });
+      created.egress = egress;
+      created.network = egress.listen().then((port) =>
+        jar.setProxy({
+          mode: "fixed_servers",
+          proxyRules: `http://127.0.0.1:${port}`,
+          proxyBypassRules: "<-loopback>",
+        }),
+      );
+      created.network.catch(() => undefined);
+      group = created;
+      this.groups.set(owner, group);
+      this.owners.set(sessionId, owner);
+      jar.webRequest.onBeforeRequest((details, callback) => {
+        const entry = [...this.entries.values()].find((entry) => entry.view.webContents.id === details.webContentsId);
+        const guarded = !!entry?.page && this.guarded.has(entry.page);
+        const allowed =
+          details.resourceType === "mainFrame"
+            ? guarded || details.url === "about:blank" || navigationAllowed(details.url, sites)
+            : requestAllowed(
+                details.url,
+                entry?.view.webContents.getURL() === "about:blank" && entry.openerURL
+                  ? entry.openerURL
+                  : (entry?.view.webContents.getURL() ?? ""),
+              );
+        callback({ cancel: !allowed });
+      });
+    }
+    const { jar, sites, egress, network } = group;
+    const partition = `paladin-browser-${owner}`;
     const guardedByPlaywright = () => {
       const page = this.entries.get(sessionId)?.page;
       return !!page && this.guarded.has(page);
     };
-    jar.webRequest.onBeforeRequest((details, callback) => {
-      // A page load is checked as navigation (by Playwright once it guards
-      // the page, so a refusal keeps the current page instead of an error
-      // page); everything else against the page that asked for it.
-      const allowed =
-        details.resourceType === "mainFrame"
-          ? guardedByPlaywright() || navigationAllowed(details.url, sites)
-          : requestAllowed(details.url, view?.webContents.getURL() ?? "");
-      callback({ cancel: !allowed });
-    });
-    jar.on("will-download", (event) => event.preventDefault());
     jar.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     jar.setPermissionCheckHandler(() => false);
-    view = new WebContentsView({
-      webPreferences: { partition, sandbox: true, contextIsolation: true, nodeIntegration: false },
+    const view = new WebContentsView({
+      ...(popupOptions?.webContents ? { webContents: popupOptions.webContents } : {}),
+      webPreferences: {
+        ...popupOptions?.webPreferences,
+        partition,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        nodeIntegrationInSubFrames: true,
+        preload: path.join(__dirname, "browserPreload.js"),
+      },
     });
     const own = view;
+    registerBrowserPrompt(own.webContents, () => this.entries.get(sessionId)?.activity);
     const parking = new BrowserWindow({
       show: false,
       width: 1200,
@@ -727,11 +846,34 @@ export class BrowserManager {
       const entry = this.entries.get(sessionId);
       if (entry) entry.blocked = url;
     };
-    // Pop-ups never open; one aimed at an allowed site would only hide
-    // the page from the agent, so it is reported like a blocked link.
     own.webContents.setWindowOpenHandler(({ url }) => {
-      refuse(url);
-      return { action: "deny" };
+      const ownerGroup = this.groups.get(owner)!;
+      if ((url !== "about:blank" && !navigationAllowed(url, sites)) || ownerGroup.ids.length >= 12) {
+        refuse(url);
+        return { action: "deny" };
+      }
+      return {
+        action: "allow",
+        createWindow: (options) => {
+          const id = randomUUID();
+          this.owners.set(id, owner);
+          ownerGroup.ids.push(id);
+          const popup = this.ensure(id, options, own.webContents.getURL());
+          const visible = !!this.visible && this.owner(this.visible) === owner;
+          ownerGroup.active = id;
+          popup.view.webContents.once("dom-ready", () => {
+            void this.attachPage(popup, id)
+              .then(() => {
+                if (visible) this.showPage(id);
+                this.state({ event: "browser/opened", sessionId: id, url: popup.view.webContents.getURL() });
+              })
+              .catch((error: unknown) => {
+                popup.blocked = error instanceof Error ? error.message : String(error);
+              });
+          });
+          return popup.view.webContents;
+        },
+      };
     });
     own.webContents.on("will-navigate", (details) => {
       if (!guardedByPlaywright() && !navigationAllowed(details.url, sites)) {
@@ -764,6 +906,11 @@ export class BrowserManager {
     // WebRTC would otherwise send UDP straight to any address.
     own.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
     const entry: Entry = {
+      attaching: null,
+      popup: popupOptions !== undefined,
+      openerURL,
+      activity: null,
+      contents: own.webContents,
       view: own,
       parking,
       page: null,
@@ -779,8 +926,37 @@ export class BrowserManager {
       refused: [],
     };
     this.entries.set(sessionId, entry);
+    own.webContents.once("destroyed", () => {
+      if (this.entries.get(sessionId) !== entry) return;
+      const shown = this.visible === sessionId;
+      this.dropPage(sessionId);
+      if (shown && this.groups.has(owner)) this.showPage(this.active(owner));
+    });
+    own.webContents.on("page-title-updated", () => this.state({ event: "browser/tabs", sessionId }));
     this.touch(sessionId);
     return entry;
+  }
+
+  private attachPage(entry: Entry, id: string): Promise<void> {
+    entry.attaching ??= this.attachFresh(entry, id).finally(() => {
+      entry.attaching = null;
+    });
+    return entry.attaching;
+  }
+  private async attachFresh(entry: Entry, id: string): Promise<void> {
+    if (!entry.page) {
+      if (!entry.popup && !entry.view.webContents.getURL()) await entry.view.webContents.loadURL("about:blank");
+      entry.targetId = await this.hub.register(entry.view.webContents);
+      entry.page = await this.findPage(entry.targetId);
+      entry.activity = new BrowserPageActivity(entry.page, () =>
+        this.state({ event: "browser/dialog", sessionId: id }),
+      );
+    }
+    await this.guardNavigation(entry);
+    if (!entry.binding) {
+      entry.binding = `__paladinAnnotation_${randomUUID().replace(/-/g, "")}`;
+      await entry.page.exposeBinding(entry.binding, (_source, message: unknown) => this.annotationMessage(id, message));
+    }
   }
 
   private connect(): Promise<Browser> {

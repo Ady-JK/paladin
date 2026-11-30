@@ -11,40 +11,16 @@
 // and Windows, so there is nothing native to compile and nothing to ship per
 // platform.
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { app, shell, utilityProcess, type UtilityProcess } from "electron";
 import { paladinDataDir } from "./sidecar";
+import { discoverVoiceModels } from "./voiceModels";
+import { isVoiceEvent } from "./voiceEvents";
 
-export type VoiceModel = {
-  id: string;
-  label: string;
-  arch: number;
-  language: string;
-  description?: string;
-  source: "bundled" | "user";
-};
+import { type VoiceEvent, type VoiceModel, type VoiceOverview } from "../contracts/voice";
+export { type VoiceEvent, type VoiceModel, type VoiceOverview };
 
-export type VoiceOverview = {
-  available: boolean;
-  models: VoiceModel[];
-  runtime?: string;
-};
-
-export type VoiceEvent = {
-  event: "ready" | "line" | "stopped" | "cancelled" | "error";
-  index?: number;
-  id?: string;
-  text?: string;
-  complete?: boolean;
-  latencyMs?: number;
-  message?: string;
-  arch?: number;
-  dir?: string;
-};
-
-const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const STREAMING_ARCHS = new Set([2, 4, 5]);
 const MAX_AUDIO_SAMPLES = 16000 * 2; // two seconds; the renderer sends 100 ms
 const IDLE_UNLOAD_MS = 5 * 60 * 1000;
 const LOAD_TIMEOUT_MS = 30_000;
@@ -53,6 +29,8 @@ type ResolvedModel = VoiceModel & { dir: string };
 
 export class VoiceManager {
   private child: UtilityProcess | null = null;
+  // A timed-out initialization can still finish; its events belong to no take.
+  private timedOutChild: UtilityProcess | null = null;
   private running = false;
   private starting = false;
   private idleTimer: NodeJS.Timeout | null = null;
@@ -89,53 +67,7 @@ export class VoiceManager {
   }
 
   models(): VoiceModel[] {
-    const found = new Map<string, VoiceModel>();
-    for (const [index, root] of this.modelRoots().entries()) {
-      let names: string[];
-      try {
-        names = readdirSync(root);
-      } catch {
-        continue;
-      }
-      for (const name of names) {
-        const dir = path.join(root, name);
-        try {
-          if (!statSync(dir).isDirectory()) continue;
-        } catch {
-          continue;
-        }
-        const model = this.readModel(dir, index === 0 ? "bundled" : "user");
-        if (!model) continue;
-        // A bundled model wins over a user copy with the same id.
-        if (!found.has(model.id)) found.set(model.id, model);
-      }
-    }
-    return [...found.values()].sort((a, b) => a.arch - b.arch || a.label.localeCompare(b.label));
-  }
-
-  private readModel(dir: string, source: "bundled" | "user"): VoiceModel | null {
-    let raw: unknown;
-    try {
-      const text = readFileSync(path.join(dir, "model.json"), "utf8");
-      if (text.length > 64 << 10) return null;
-      raw = JSON.parse(text);
-    } catch {
-      return null;
-    }
-    if (!raw || typeof raw !== "object") return null;
-    const record = raw as Record<string, unknown>;
-    const id = typeof record.id === "string" ? record.id : "";
-    const label = typeof record.label === "string" ? record.label.trim() : "";
-    const arch = typeof record.arch === "number" ? record.arch : -1;
-    if (!MODEL_ID.test(id) || !label || label.length > 120 || !STREAMING_ARCHS.has(arch)) return null;
-    return {
-      id,
-      label,
-      arch,
-      language: typeof record.language === "string" && record.language ? record.language : "en",
-      description: typeof record.description === "string" ? record.description.slice(0, 240) : undefined,
-      source,
-    };
+    return discoverVoiceModels(this.modelRoots());
   }
 
   private resolve(modelId: string): ResolvedModel | null {
@@ -207,25 +139,18 @@ export class VoiceManager {
     this.disposed = true;
     this.clearIdle();
     this.rejectPending(new Error("voice is shutting down"));
-    const child = this.child;
-    this.child = null;
-    this.running = false;
-    if (!child) return;
-    try {
-      child.postMessage({ type: "shutdown" });
-    } catch {
-      // Already gone.
-    }
-    child.kill();
+    this.retireChild();
   }
 
   private ensureChild(): void {
+    if (this.child && this.child === this.timedOutChild) this.retireChild();
     if (this.child) return;
     const child = utilityProcess.fork(this.workerPath(), [], {
       serviceName: "paladin-voice",
       stdio: "pipe",
     });
     this.child = child;
+    this.timedOutChild = null;
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       const text = chunk.trim();
@@ -236,10 +161,14 @@ export class VoiceManager {
       const text = chunk.trim();
       if (text) console.log(`[voice] ${text}`);
     });
-    child.on("message", (message: VoiceEvent) => this.handleEvent(message));
+    child.on("message", (message: unknown) => {
+      // Queued messages can outlive unload/dispose and reach a replacement load.
+      if (this.child === child && this.timedOutChild !== child && isVoiceEvent(message)) this.handleEvent(message);
+    });
     child.on("exit", (code) => {
       if (this.child !== child) return;
       this.child = null;
+      this.timedOutChild = null;
       this.running = false;
       this.rejectPending(new Error("voice: the dictation process exited"));
       if (!this.disposed) {
@@ -250,7 +179,6 @@ export class VoiceManager {
   }
 
   private handleEvent(event: VoiceEvent): void {
-    if (!event || typeof event !== "object") return;
     switch (event.event) {
       case "ready":
         this.running = true;
@@ -282,6 +210,8 @@ export class VoiceManager {
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending = null;
+        this.timedOutChild = this.child;
+        this.running = false;
         this.scheduleIdle();
         reject(new Error("voice: the model took too long to load"));
       }, LOAD_TIMEOUT_MS);
@@ -333,14 +263,21 @@ export class VoiceManager {
     // No dictation for five minutes: drop the model and its memory. The
     // next press respawns the process and reloads it.
     if (this.running || this.starting || !this.child) return;
+    this.retireChild();
+    console.log("[voice] unloaded the idle model");
+  }
+
+  private retireChild(): void {
     const child = this.child;
     this.child = null;
+    this.timedOutChild = null;
+    this.running = false;
+    if (!child) return;
     try {
       child.postMessage({ type: "shutdown" });
     } catch {
       // Already gone.
     }
     child.kill();
-    console.log("[voice] unloaded the idle model");
   }
 }
