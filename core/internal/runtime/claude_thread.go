@@ -2,12 +2,11 @@ package runtime
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
-	"github.com/Ady-JK/paladin/core/internal/agent"
 	"github.com/Ady-JK/paladin/core/internal/claude"
 	"github.com/Ady-JK/paladin/core/internal/transcript"
 	"github.com/google/uuid"
@@ -25,6 +24,7 @@ type claudeThread struct {
 	cost                                          float64
 	costModels                                    map[string]float64
 	kick                                          chan struct{}
+	watched                                       chan struct{} // closed when watch returns; nil for a thread with no watcher
 	ready                                         chan struct{}
 	tasks                                         map[string]string
 	taskResults                                   map[string]claude.Raw
@@ -74,18 +74,9 @@ func (r *AgentRuntime) claudeThreadFor(ctx context.Context, sess *transcript.Ses
 		case <-th.client.Done():
 			r.claudeDrop(id)
 		default:
-			th.mu.Lock()
-			if th.run != nil {
-				th.mu.Unlock()
-				return nil, false, errors.New("claude session already has an active turn")
+			if err := th.acquire(run); err != nil {
+				return nil, false, err
 			}
-			th.run = run
-			th.adopting = false
-			if th.ready != nil {
-				close(th.ready)
-				th.ready = nil
-			}
-			th.mu.Unlock()
 			mode := claude.ModePlan
 			if !plan {
 				mode = th.actMode
@@ -139,7 +130,7 @@ func (r *AgentRuntime) claudeThreadFor(ctx context.Context, sess *transcript.Ses
 	} else {
 		opts.Resume = threadID
 	}
-	th := &claudeThread{r: r, sessionID: id, cwd: sess.Meta.Cwd, threadID: threadID, model: model, effort: effort, run: run, kick: make(chan struct{}, 1)}
+	th := &claudeThread{r: r, sessionID: id, cwd: sess.Meta.Cwd, threadID: threadID, model: model, effort: effort, run: run, kick: make(chan struct{}, 1), watched: make(chan struct{})}
 
 	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
@@ -168,127 +159,11 @@ func (r *AgentRuntime) claudeThreadFor(ctx context.Context, sess *transcript.Ses
 		sess.Meta.Harness = &transcript.Harness{Name: HarnessClaude, ThreadID: threadID}
 	}
 	r.claudePut(id, th)
-	go th.watch()
-	return th, fresh && !opts.ForkSession, nil
-}
-func (th *claudeThread) control(ctx context.Context, request claude.Raw) (any, error) {
-	for {
-		th.mu.Lock()
-		run := th.run
-		if run != nil {
-			run.callbacks.Add(1)
-			th.mu.Unlock()
-			defer run.callbacks.Done()
-			cctx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			stop := context.AfterFunc(run.callbackCtx, cancel)
-			defer stop()
-			return run.control(cctx, request)
-		}
-		if th.ready == nil {
-			th.ready = make(chan struct{})
-		}
-		ready := th.ready
-		start := !th.adopting
-		th.adopting = true
-		th.mu.Unlock()
-		if start {
-			if err := th.adopt(); err != nil {
-				th.mu.Lock()
-				th.adopting = false
-				th.mu.Unlock()
-				return nil, err
-			}
-		}
-		select {
-		case <-ready:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-}
-func (th *claudeThread) release() {
-	th.mu.Lock()
-	run := th.run
-	th.run = nil
-	if th.ready == nil {
-		th.ready = make(chan struct{})
-	}
-	th.mu.Unlock()
-	if run != nil {
-		run.cancelCallbacks()
-		run.callbacks.Wait()
-	}
-	select {
-	case th.kick <- struct{}{}:
-	default:
-	}
-}
-func (th *claudeThread) adopt() error {
-	settings := th.r.subagents.settingsFor(th.sessionID, th.cwd)
-	provider := HarnessClaude
-	_, done, err := th.r.hub.Submit(agent.Request{SessionID: th.sessionID, Cwd: th.cwd, Provider: &provider, Model: settings.Model, Permissions: settings.Permissions, Mode: settings.Mode, Resume: true}, SubmitOpts{})
-	if err != nil {
-		return err
-	}
 	go func() {
-		<-done
-		th.mu.Lock()
-		failed := th.adopting && th.run == nil
-		th.mu.Unlock()
-		if failed {
-			// A cancelled queued adoption or startup failure never acquired the
-			// stream. Retire it so callbacks cannot wait on readiness forever.
-			th.client.Close()
-			th.mu.Lock()
-			th.adopting = false
-			if th.ready != nil {
-				close(th.ready)
-				th.ready = nil
-			}
-			th.mu.Unlock()
-		}
+		defer close(th.watched)
+		th.watch()
 	}()
-	return nil
-}
-
-func (th *claudeThread) watch() {
-	for {
-		select {
-		case <-th.sub.Wake():
-		case <-th.kick:
-		case <-th.client.Done():
-			return
-		}
-		for {
-			th.mu.Lock()
-			if th.run != nil || th.adopting {
-				th.mu.Unlock()
-				break
-			}
-			raw, ok := th.sub.Peek()
-			if !ok {
-				th.mu.Unlock()
-				break
-			}
-			if raw.Str("type") == "assistant" || raw.Str("type") == "stream_event" {
-				th.adopting = true
-				th.mu.Unlock()
-				if err := th.adopt(); err != nil {
-					th.mu.Lock()
-					th.adopting = false
-					th.mu.Unlock()
-					_, _ = th.sub.Next()
-				}
-				break
-			}
-			_, _ = th.sub.Next()
-			th.mu.Unlock()
-			if err := th.taskEvent(raw, nil); err != nil {
-				th.r.hub.PublishSession(th.sessionID, "session/refresh")
-			}
-		}
-	}
+	return th, fresh && !opts.ForkSession, nil
 }
 func (r *AgentRuntime) forgetClaudeThread(id string) {
 	r.claudeMu.Lock()
@@ -307,9 +182,46 @@ func (r *AgentRuntime) closeClaudeThreads() {
 	var wg sync.WaitGroup
 	for _, th := range threads {
 		wg.Add(1)
-		go func() { defer wg.Done(); th.client.Close() }()
+		go func() {
+			defer wg.Done()
+			th.client.Close()
+			// Closing the client ends the watcher, which may be publishing a
+			// status event to a sink that is slow to drain; wait for it, but
+			// not forever, so one stuck sink cannot hold up host exit.
+			if !awaitClosed(th.watched, claudeWatcherGrace) {
+				fmt.Fprintf(os.Stderr, "claude thread %s: its watcher was still running after %s\n", th.sessionID, claudeWatcherGrace)
+			}
+		}()
 	}
 	wg.Wait()
+}
+
+// claudeWatcherGrace bounds how long runtime shutdown waits for a thread's
+// watcher after its client is closed.
+const claudeWatcherGrace = 3 * time.Second
+
+// awaitClosed waits up to limit for done to close and reports whether it did.
+// A nil channel means there is nothing to wait for.
+func awaitClosed(done <-chan struct{}, limit time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	// Look first, so a channel that is already closed is never reported open
+	// because the limit ran out at the same moment.
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	if limit <= 0 {
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(limit):
+		return false
+	}
 }
 
 // A new conversation after a rewind must never resume the abandoned tail.

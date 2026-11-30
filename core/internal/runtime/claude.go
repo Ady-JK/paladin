@@ -5,16 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Ady-JK/paladin/core/internal/agent"
 	"github.com/Ady-JK/paladin/core/internal/claude"
-	"github.com/Ady-JK/paladin/core/internal/codex"
 	"github.com/Ady-JK/paladin/core/internal/harness/claudeadapter"
 	"github.com/Ady-JK/paladin/core/internal/permission"
 	"github.com/Ady-JK/paladin/core/internal/session"
@@ -25,95 +22,6 @@ import (
 
 const HarnessClaude = "claude"
 
-// claudeCatalog caches what launching the Claude CLI reveals (sign-in, models,
-// and per-folder commands). Each launch takes seconds, so a chat switch must
-// not pay for it again: see staleCache.
-type claudeCatalog struct {
-	status   staleCache[claude.Status]
-	mu       sync.Mutex
-	commands map[string]*staleCache[[]ClaudeCommand]
-}
-
-const (
-	claudeStatusTTL   = time.Minute
-	claudeCommandsTTL = 5 * time.Minute
-)
-
-func findHarnessBinary(name string) error {
-	var err error
-	switch name {
-	case HarnessCodex:
-		_, err = codex.FindBinary()
-	case HarnessClaude:
-		_, err = claude.FindBinary()
-	default:
-		err = fmt.Errorf("unknown harness %q", name)
-	}
-	return err
-}
-
-func (r *AgentRuntime) ClaudeStatus(deep bool) claude.Status {
-	st := claude.Status{Models: []claude.Model{}, Permissions: []string{}}
-	bin, err := claude.FindBinary()
-	if err != nil {
-		st.Error = err.Error()
-		return st
-	}
-	st.Installed = true
-	if !deep {
-		return st
-	}
-	// A failed load comes back as the status carrying its error and is not kept.
-	loaded, _ := r.claudeCatalog.status.get(claudeStatusTTL, func() (claude.Status, error) {
-		out := r.loadClaudeStatus(bin)
-		if out.Error != "" {
-			return out, errors.New(out.Error)
-		}
-		return out, nil
-	})
-	return loaded
-}
-
-// loadClaudeStatus launches the CLI to read sign-in state and the model list.
-func (r *AgentRuntime) loadClaudeStatus(bin string) claude.Status {
-	st := claude.Status{Installed: true, Models: []claude.Model{}, Permissions: []string{}}
-	ctx, cancel := context.WithTimeout(r.sideCtx, 45*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "auth", "status")
-	data, err := cmd.Output()
-	if err != nil {
-		st.Error = "Claude Code is not signed in: run `claude auth login` in a terminal"
-		return st
-	}
-	auth := claude.Decode(data)
-	st.LoggedIn = auth.Bool("loggedIn")
-	st.Account = auth.Str("authMethod")
-	if !st.LoggedIn {
-		st.Error = "Claude Code is not signed in: run `claude auth login` in a terminal"
-		return st
-	}
-	c, err := claude.Start(ctx, claude.Options{Cwd: os.TempDir(), PermissionMode: "default"}, nil)
-	if err != nil {
-		st.Error = err.Error()
-		return st
-	}
-	defer c.Close()
-	st.Version = c.Info.Str("claude_code_version")
-	st.Models = c.Models()
-	st.Permissions = []string{"read-only", "full-access"}
-	return st
-}
-
-// WarmClaude loads the status and the folder's commands in the background, so
-// the first switch to a Claude chat finds them already read.
-func (r *AgentRuntime) WarmClaude(cwd string) {
-	go func() {
-		if st := r.ClaudeStatus(true); st.Error != "" {
-			return
-		}
-		_, _ = r.ClaudeCommands(cwd)
-	}()
-}
 func (r *AgentRuntime) claudeThinkingGet(model string) (ThinkingView, error) {
 	st := r.ClaudeStatus(true)
 	if st.Error != "" {
