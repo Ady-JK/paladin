@@ -20,10 +20,12 @@ flowchart LR
 | `src/main.ts` | Initializes features, loads workspace and sessions, and connects to the core. |
 | `src/core/api.ts` | Renderer wrapper for core RPCs and desktop bridge operations. |
 | `src/core/state.ts`, `dom.ts`, `types.ts` | Shared state, element references and contract types. |
+| `contracts/` | Type-only desktop bridge, Electron IPC channel, browser and voice message contracts shared across process boundaries. |
 | `src/features/` | Chat, sessions, model selection, IDE, settings, voice and side-pane behavior. |
 | `src/styles.css`, `src/styles/` | Tailwind entry, theme tokens and feature stylesheets. Import order affects the cascade. |
 | `electron/main.ts`, `preload.ts` | Window, trusted IPC, lifecycle and the context-isolated renderer bridge. |
-| `electron/sidecar.ts`, `remote.ts` | Local or SSH host startup, JSONL requests, event delivery and reconnection. |
+| `electron/browserUiIpc.ts`, `browserIpc.ts` | Browser toolbar IPC registration and runtime input decoding, including the bounds check shared with personal web views. |
+| `electron/sidecar.ts`, `sidecarProtocol.ts`, `remote.ts` | Local or SSH host startup, JSONL envelope decoding, request settlement, event delivery and reconnection. |
 | `electron/browser*.ts`, `voice.ts` | Native browser and on-device voice boundaries. |
 | `e2e/` | Playwright tests, renderer stub and opt-in live tests. |
 
@@ -44,17 +46,19 @@ The Sessions, Files and Tabs controls share the left rail across agent and IDE m
 | Renderer area | Main modules and connections |
 | --- | --- |
 | Conversation | `chat.ts` submits messages; `live.ts`, `turnView.ts`, `toolRun.ts` and `chatView.ts` render events and history. |
-| Sessions and context | `sessions.ts` and `sessions/history.ts` attach and page history; `contextBox.ts`, `models.ts`, `thinking.ts` and `usage.ts` render current controls and accounting. |
+| Sessions and context | `sessions.ts` lists, opens and deletes sessions; `sessions/history.ts` builds transcript rows and `sessions/earlierHistory.ts` pages older turns in as the reader scrolls up; `contextBox.ts`, `models.ts`, `thinking.ts` and `usage.ts` render current controls and accounting. |
 | IDE and changes | `ide.ts` and `features/ide/` own editor, explorer and diagnostics; side-pane change modules display session diffs. |
-| Side surfaces | `sidePane.ts` coordinates session tabs; `sidePane/` implements browser, web, terminal, side-chat, agent and changes tabs. |
+| Side surfaces | `sidePane.ts` coordinates session tabs; `sidePane/` implements browser, web, terminal, side-chat, agent and changes tabs, plus the native-page cover and follow helpers. |
 | Configuration | `settings.ts` and feature-specific modules call the core for providers, memory, tools, MCP and related settings. |
 | Input | `mentions.ts`, `tags.ts` and `attachments.ts` prepare file references and copied uploads before `chat.ts` submits a turn. |
 
-The preload bridge exposes named desktop capabilities as well as the generic host RPC entry point. Electron validates privileged IPC against the main frame. Renderer state is presentation state: a sidecar restart or session reattachment must obtain authoritative turn and history state from the core.
+The preload bridge exposes named desktop capabilities as well as the generic host RPC entry point. Its exposed object is checked against `contracts/desktopBridge.d.ts`; voice message declarations live in `contracts/voice.d.ts`. `contracts/desktopIpc.d.ts` derives channel signatures from that public bridge and checks main registrations and preload calls, keeping request/reply, audio sends and pushed subscriptions distinct. These declaration-only modules have no runtime imports, so sharing a contract does not give the renderer access to Electron or Node. `electron/trustedIpc.ts` checks caller identity against the current main window for each call, including after window recreation. It gates both request/reply handlers and fire-and-forget audio; each handler remains responsible for runtime argument checks.
+
+`electron/browserUiIpc.ts` registers browser toolbar capabilities with explicit browser-service, host-lookup and current-connection dependencies. It owns their app-lifetime request IDs. `electron/browserIpc.ts` decodes allowed actions/fields and checks shared browser-view bounds. The [desktop IPC inventory](../docs/IPC-BOUNDARIES.md) maps all channels to their runtime checks and service owners. Renderer state is presentation state: a sidecar restart or session reattachment must obtain authoritative turn and history state from the core.
 
 ## Local and remote core
 
-For a local connection, Electron launches the built `agent-host` binary with piped stdio. `sidecar.ts` associates JSONL responses with pending calls and forwards events to the renderer. It monitors the process, applies request deadlines and attempts to restart a failed host with backoff. The core reserves stdout for JSONL and sends diagnostic output to stderr.
+For a local connection, Electron launches the built `agent-host` binary with piped stdio. `sidecarProtocol.ts` classifies JSONL envelopes without owning calls or processes. `sidecar.ts` associates responses with pending calls and forwards events to the renderer. It monitors the process, applies request deadlines and attempts to restart a failed host with backoff. The shared declaration-only host types live in `contracts/host.d.ts`; their existing transport/notification exports remain available. The core reserves stdout for JSONL and sends diagnostic output to stderr.
 
 For an SSH connection, `remote.ts` starts the configured absolute host binary with `ssh -T`, batch authentication and strict host-key checking. The same JSONL protocol flows through SSH; Paladin does not create a separate core HTTP server. The remote host uses its own workspace, data directory, keys, toolchain and processes. A desktop connection is not a shared multi-client server. Browser and voice capabilities remain on the desktop; a remote development server needs a separate port forward before opening it locally.
 
@@ -63,9 +67,11 @@ For an SSH connection, `remote.ts` starts the configured absolute host binary wi
 Paladin has two browser paths:
 
 - **Web tabs** are user-facing `https` sites in the side pane. They use Electron `WebContentsView`s and share the persistent `persist:paladin-sites` partition. Tabs are associated with a session; open tabs are not restored after restart, while saved sites and the persistent login partition remain. Navigation events update the toolbar and tab title.
-- **The agent browser** is controlled through the `browser` tool and the browser side-pane tab. It uses isolated, in-memory session partitions and a local Chromium debugging connection for the bundled Playwright client. Its navigation and egress controls, site permissions, element picker and screenshot flow are implemented in `electron/browser*.ts` and the core browser tool. Localhost and approved web navigation follow those controls; it does not share the web tabs' login partition.
+- **The agent browser** is controlled through the `browser` tool and the browser side-pane tab. It uses isolated, in-memory session partitions and a local Chromium debugging connection for the bundled Playwright client. Its tabs/popups, iframe targeting, form and drag interactions, file transfers, dialogs, diagnostics, viewport presets and user/agent handoff are described in the [agent-browser guide](../docs/AGENT-BROWSER.md). Navigation and egress controls, the element picker and screenshot flow remain in `electron/browser*.ts` and the core browser tool. It does not share the Web tabs' login partition.
 
-Native views render above HTML, so ordinary CSS z-index cannot put a renderer menu or drawer over them. When an overlay intersects an active native surface, `sidePane.ts` captures a still image and hides the live view; after the overlap ends it restores the live view. This keeps menus, modals and drawers visible without discarding the underlying page. The browser egress guard and trusted-main-frame IPC checks are separate from this visual behavior.
+Native views render above HTML, so ordinary CSS z-index cannot put a renderer menu or drawer over them. When an overlay intersects an active native surface, `sidePane.ts` captures a still image and hides the live view; after the overlap ends it restores the live view. Overlap detection and still-image handling live in `sidePane/nativeCover.ts`, and the per-frame loop that keeps a native view on its moving surface lives in `sidePane/followSurface.ts`. This keeps menus, modals and drawers visible without discarding the underlying page. The browser egress guard and trusted-main-frame IPC checks are separate from this visual behavior.
+
+Browser request/reply/state and shared value types live in `contracts/browser.d.ts`. `electron/browserRequests.ts` owns per-session action ordering and reply formatting; `BrowserManager` retains page activity, navigation, authorization and native surfaces. Separate sessions can run concurrently, and a failed action does not block later requests. Closing a page does not cancel queued work; completion still belongs to the underlying browser action.
 
 Conversation links route to the appropriate browser surface according to their URL. Browser screenshots are stored under the session and can be sent to a vision-capable model. `build:electron` copies the lockfile-resolved `playwright-core` client into `dist-electron/vendor/`; Electron supplies Chromium, so a separate browser download is not needed for the agent browser.
 
@@ -83,12 +89,12 @@ The renderer captures microphone audio and sends mono float32 chunks through pre
 
 The Vite build emits the renderer with relative asset paths so it can load from the packaged `file:` URL. TypeScript compiles the Electron main and preload files into `dist-electron/`; the packaging helper adds the Playwright client used for browser automation. `electron-builder.json` packages those outputs with the sidecar binary and prepared voice resources. The core protocol remains the same in a packaged build.
 
-The main renderer uses a content security policy and a context-isolated preload. Remote websites do not gain the host's renderer privileges. Browser site isolation and tool-level permission checks address different boundaries. Native tools run without an OS sandbox; a guard asks before catastrophic actions.
+The main renderer uses a content security policy and a context-isolated preload. ESLint rejects static renderer imports of Node built-ins and Electron implementations; shared process types belong in `contracts/`. Remote websites do not gain the host's renderer privileges. Browser site isolation and tool-level permission checks address different boundaries. Native tools run without an OS sandbox; a guard asks before catastrophic actions.
 
 ## Build and test flow
 
 From the repository root, `make app-dev` prepares voice assets, builds the core and Electron code, and starts Vite on the fixed port 5173 plus Electron. `make app` prepares voice assets, cleans generated build outputs, compiles the release sidecar, builds the renderer and Electron main/preload, then invokes electron-builder. Packages and unpacked output go to `desktop-app/release/`. The build script also repairs recoverable stale pnpm hoisted links in a relocated dependency tree.
 
-Within `desktop-app/`, `pnpm typecheck` checks renderer, Electron and E2E TypeScript; `pnpm lint` runs ESLint, knip and Prettier; `pnpm test:build` checks packaging helpers; and `pnpm exec playwright test` runs the suite. The root `make test` and `make lint` also cover the Go core. Renderer tests generally use `e2e/paladin-stub.js`; Electron tests exercise native integration. Live LiteLLM tests are opt-in and require the local proxy, key and a real built sidecar; ordinary UI tests do not prove provider behavior.
+Within `desktop-app/`, `pnpm typecheck` checks renderer, Electron and E2E TypeScript; `pnpm lint` runs ESLint, knip and Prettier; `pnpm test:unit` checks preload routing/subscription cleanup, IPC authorization and browser handlers, event/request queues, shared channel types and renderer import rules through Node fixtures; `pnpm test:build` checks packaging helpers; and `pnpm exec playwright test` runs the suite. The root `make test` and `make lint` also cover the Go core. Renderer tests generally use `e2e/paladin-stub.js`; Electron tests exercise native integration. Live LiteLLM tests are opt-in and require the local proxy, key and a real built sidecar; ordinary UI tests do not prove provider behavior.
 
 Generated `node_modules/`, `dist/`, `dist-electron/`, `release/` and Playwright reports are not source. Dependency installation must use the existing approved internal registry configuration.

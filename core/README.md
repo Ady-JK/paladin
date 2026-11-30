@@ -22,6 +22,9 @@ JSONL request → dispatcher → methods.go → AgentRuntime → result
 
 The hub publishes globally sequenced lifecycle and `chat/*` events. `attach` returns a consistent snapshot of the newest history page, live turn, queued turns, buffered events and sequence position. A client can render the snapshot and ignore events already represented in it. Older history is obtained with `sessionHistoryPage`. Background turns continue when a different session is selected. On shutdown the runtime stops turns and closes its managed services; Electron handles sidecar restart and reconnection.
 
+The [resource lifetime map](../docs/RESOURCE-LIFETIMES.md) records inspected
+worker ownership and shutdown contracts, with outstanding audit paths.
+
 ## Turn execution
 
 `internal/agent/template.go` resolves the turn's session, provider, prompt, tool registry, permission gate and runtime dependencies. `agent.go` manages the turn state and journal; `loop.go` runs model rounds:
@@ -69,7 +72,16 @@ Prompt material comes from the configured system prompt, built-in guidance, work
 
 Agents always run with full access; `internal/permission/` holds the guard (`guard.go`, `shellparse.go`) and the gate that wires it into the tool loop. The guard asks the user once before wipe-style deletes, exposing ports and credential theft or persistence; everything else runs with ordinary user privileges and no OS sandbox. There are no modes or saved rules. External agents run wide open under their own enforcement.
 
-The agent shell tool manages jobs. Output is written to session job logs, and a long foreground operation can return a job ID for later wait, status or cancellation. A user-opened terminal is instead an interactive PTY managed through the desktop/host terminal path and runs with the user's OS permissions.
+The agent shell tool manages jobs. Output is written to session job logs, and a
+long foreground operation can return a job ID. Background jobs report their own
+completion; the tool supports status and cancellation, with no wait action.
+A user-opened terminal is an interactive PTY running with the user's OS
+permissions. In `cmd/agent-host/`, `terminal.go` owns terminal admission, launch
+and controls, `terminal_input.go` owns queued input, and `terminal_output.go`
+owns output delivery, PTY closure and process reaping. Output is drained before
+the process is waited on, its hub entry is removed and exit is published. Direct
+event delivery retains backpressure; closing a terminal signals its process
+without joining that reader.
 
 A turn's tool definitions and policies connect several layers:
 
@@ -79,6 +91,20 @@ A turn's tool definitions and policies connect several layers:
 4. The approved tool runs with the user account permissions or its external agent execution policy. Its output becomes a model-facing tool result and a renderer-facing activity event. Long output can be retained on disk with a shortened inline result.
 
 `internal/mcp/` owns server discovery and lifecycle, and provides tools through the normal registry and permission gate. Hooks run at defined lifecycle points. LSP services provide diagnostics to editing flows. Skills, commands, custom prompt text and workspace instructions add context or change turn behavior. Subagents have their own sessions and turns, controlled through the parent. Undo snapshots and worktrees are implemented by `internal/snapshot/` and `internal/worktree/` with runtime coordination.
+
+Within MCP, `client.go` owns connection setup and tool operations, `client_rpc.go`
+owns checked message encoding, request lifetimes and inbound routing, and
+`protocol.go` defines the server data contract. `diagnostics.go` keeps bounded
+log tails. The HTTP and stdio transports own network and process I/O; the manager
+owns configured server lifetimes and closes them during runtime shutdown.
+
+Within LSP, `conn.go` owns framed RPC transport, `server.go` owns process and
+document synchronization, and `manager.go` selects servers and coordinates their
+lifetimes. `diagnostics.go` projects published LSP values into the existing
+bounded report. That formatter takes values and owns no process, context or I/O.
+Server cleanup joins initialization and transport workers after process exit
+closes their pipes; signalling a closed connection alone does not interrupt I/O.
+Manager close also joins the idle reaper after stopping servers and warm-ups.
 
 ## Storage and recovery
 
@@ -97,6 +123,7 @@ The data root is `PALADIN_DATA_DIR` when set, otherwise the OS configuration dir
     tool-output/          retained long outputs
     tmp/                  shell job logs
     browser/screenshots/  agent browser captures
+    browser/downloads/    completed agent browser downloads
     side-chats/           side conversations
   memory/                 user, global and per-project memory
   snapshots/              undo snapshot repositories

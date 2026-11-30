@@ -2,7 +2,7 @@
 
 Paladin is a desktop coding agent. The Electron application provides chat, an IDE, terminals, browser surfaces and settings; a Go process called `agent-host` owns sessions, model requests, tools and persistence. The two halves communicate through a JSON-lines protocol. The desktop can start the core locally or run the same core over SSH.
 
-This README maps the system as a whole. The [core README](core/README.md) explains the Go runtime; the [desktop README](desktop-app/README.md) covers Electron and the renderer. [PROTOCOL.md](desktop-app/PROTOCOL.md) is the authoritative request, response and event reference. 
+This README maps the system as a whole. The [core README](core/README.md) explains the Go runtime; the [desktop README](desktop-app/README.md) covers Electron and the renderer. [PROTOCOL.md](desktop-app/PROTOCOL.md) is the authoritative request, response and event reference. [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, local development and verification.
 
 ## System boundaries
 
@@ -68,6 +68,7 @@ The root `Makefile` connects voice asset preparation, the Go sidecar, the render
 | `make` or `make app-dev` | Prepare voice assets, build the sidecar and Electron code, then run Vite and Electron for development. |
 | `make app` | Prepare voice assets, clean generated outputs, build the release sidecar and package the desktop app into `desktop-app/release/`. |
 | `make test` | Run Go tests, UI typechecking, build checks and Playwright tests. |
+| `make check` | Run the local lint and test gates in order, stopping on failure. |
 | `make lint` | Run the configured Go and desktop lint/dead-code checks. |
 | `make fmt` | Apply the configured Go and desktop formatters. |
 | `make voice` / `make voice-all` | Prepare the default voice assets / all registered models. |

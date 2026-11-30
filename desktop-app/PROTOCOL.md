@@ -13,6 +13,13 @@ separate setup command, not a JSONL method.
 - stdout: responses + stream events, one JSON object per line
 - stderr: logs (never JSONL)
 
+`main` constructs one host registry with `newMethods` in
+`core/cmd/agent-host/methods.go`, binding terminal methods to that host's hub.
+Each registration keeps its handler, execution class and turn-start stop policy
+together; dispatch receives this registry explicitly. The ten IDE handlers delegate
+through `methods_ide.go`, which owns their existing JSON decoding and argument
+forwarding; workspace/file policy remains in the runtime.
+
 ## Requests (stdin)
 
 ```json
@@ -25,7 +32,7 @@ separate setup command, not a JSONL method.
 | method | params | result |
 |---|---|---|
 | `ping` | `{}` | `{"ok":true}` |
-| `browserReply` | `{id,ok,result?,imageBase64?,error?}` | `bool`: resolves a pending `browser` tool call. The host emits `browser/request` with the same id; Electron runs Playwright and returns the result. Screenshot bytes are bounded and saved in the session before the model sees them. `open` takes local apps and http(s) sites (the gate asks per site first); a result may carry `blocked_navigation` when the page tried to leave the session's sites |
+| `browserReply` | `{id,ok,result?,imageBase64?,fileBase64?,fileName?,error?}` | `bool`: resolves a pending `browser` tool call. The host emits `browser/request` with the same id; Electron runs Playwright and returns the result. Screenshot bytes are bounded and saved in the session before the model sees them. `open` takes local apps and http(s) sites (opening adds a site to the session navigation scope); a result may carry `blocked_navigation` when the page tried to leave the session's sites |
 | `ideReadFile` | `{cwd,path}` | `{path,content,version}`: reads a workspace text file up to 2 MiB |
 | `ideFileStatuses` | `{cwd,files:[{path,version}]}` | File change states for up to 128 open files, with bounded metadata caching |
 | `ideSaveFile` | `{cwd,path,content,version}` | `{path,content,version}`: checks the version read before atomically saving |
@@ -67,7 +74,7 @@ separate setup command, not a JSONL method.
 | `listSessions` | `{cwd?,limit?}` | `SessionInfo[]` (with `harness?` on a Codex session), newest first; only the `limit` newest sessions' transcripts are read. A session that cannot be read is still listed with `damaged` (the reason) so it can be deleted; its `cwd` may be empty (see Transcript format) |
 | `sessionHistory` | `{sessionId,cwd?}` | `HistoryMessage[]` (the whole transcript; the renderer paints a page instead) |
 | `sessionHistoryPage` | `{sessionId,cwd?,limit?,before?}` | `HistoryPage` (`messages`, `start`, `hasMore`, `total`); `before` is the row ordinal to end at (`0` = newest), so appending a turn never shifts an older page. `limit` defaults to 120. The renderer uses this for the initial paint and for "load earlier" |
-| `syncSession` | `{sessionId,cwd?}` | `boolean`: whether linked Codex history changed. Reads Codex's saved turns without resuming it or starting inference; skips a session while Paladin is running its turn. The renderer checks the visible Codex session periodically and when the window gains focus. Opening a linked session and sending its next message also refresh its history. |
+| `syncSession` | `{sessionId,cwd?}` | `boolean`: whether linked external-agent history changed. Reads Codex's saved turns or Claude Code's project transcript files without starting inference; skips a session while Paladin is running its turn. Claude also leaves a live CLI's transcript ownership intact and skips reverted history. The renderer checks the visible Codex session periodically and when the window gains focus. Opening a linked session schedules a background refresh; a Codex session's next turn also refreshes its history. |
 | `startCodexDiscovery` | `{}` | `true` immediately: schedules one background worker per host. The renderer calls it on launch and host restart. Active saved Codex threads appear in the normal session list automatically; metadata is discovered before histories are hydrated, one session at a time. Scans repeat every minute. Deleted Paladin links stay hidden from discovery until explicitly imported again. No agent turn is started. |
 | `sessionImages` | `{sessionId,cwd?}` | `ImagesView` (`latestUser`, `images[]` of `{index,role,path,name?}`): just the image rows, so a finished turn does not re-download the transcript to find a screenshot |
 | `saveAttachment` | `{sessionId,cwd?,name,data}` (base64, up to 10 MiB decoded) | Session-owned attachment reference |
@@ -345,10 +352,12 @@ Unary:
 ```
 
 Responses are matched by `id` and can arrive out of request order. The
-host answers control calls (`ping`, `stopChat`, `cancelTurn`,
-`answerApproval`, `answerAsk`, `cancelAsk`, `turns`, `resources`,
-`getWorkspace`, `fsHome`, `resolveWorkspace`) inline, so they never wait
-behind slow work. Everything else runs on a bounded worker pool:
+host dispatches control calls (such as `ping`, `stopChat`, `cancelTurn`,
+`answerApproval`, `answerAsk`, `cancelAsk`, `turns`,
+`getWorkspace`, `fsHome`, `resolveWorkspace`) outside the worker pools.
+Quick controls answer on the request loop; a stop for a specific session
+waits for its start gate on an asynchronous helper. Other requests, including
+host sampling through `resources`, run on a bounded worker pool:
 
 - session mutations (`submitChat`, `steerChat`, `renameSession`, `forkSession`,
   `deleteSession`, `revertSession`, …) run one at a time per `sessionId`, in
@@ -364,6 +373,34 @@ and waits for one already starting so the stop reaches its turn. When
 too many requests are in flight a request fails at once with `agent host
 is busy, try again`; after stdin closes, queued requests fail with `agent
 host is shutting down`.
+
+On stdin EOF, dispatcher shutdown includes admitted stop helpers in the same
+grace-period wait as its pool workers. A stop that loses admission to shutdown
+receives the existing `agent host is shutting down` error. A grace timeout
+does not cancel already running handlers or helpers; repeated dispatcher close
+calls retain their immediate return. Signal-driven process exit has a separate
+runtime shutdown path.
+
+One host-owned output instance serializes complete JSONL frames from responses,
+turn/browser events, PTY output and queued state notices. Direct writes retain
+backpressure; MCP, tools and agent state notices queue without blocking their
+publishers. Notice order is preserved, with no additional ordering guarantee
+across independent producers. Writes retain best-effort delivery without
+retries. EOF flushes the notice queue after runtime and dispatcher shutdown;
+that flush has no timeout and requires the writer to make progress. The signal
+path adds no queue flush or writer join. The output owner does not close stdout.
+
+Terminal cleanup also covers a start already spawning when cleanup runs: if
+that process publishes afterward, it receives the same best-effort termination
+as registered terminals. The racing start retains its normal terminal-ID
+response and existing reader-owned exit delivery. Cleanup does not join spawn
+or output, and fresh starts after a close-all remain allowed.
+
+Terminal admission retains the limits of 32 total and 8 per session, counting
+starts still spawning as well as registered terminals. Launch failure releases
+the reserved slot; successful publication transfers it to the terminal entry
+under the same lock. Refusals retain the existing `too many open terminals`
+and `too many open terminals for this session` errors.
 
 Events are broadcast for every turn, whoever submitted it. Each carries
 `event`, a global strictly increasing `seq`, `sessionId` and `turnId`:
@@ -526,6 +563,14 @@ known secret patterns and stored provider keys. Built-in `read` returns file
 contents unmasked so edits can match. Redaction is best effort.
 
 ### MCP servers
+
+`mcpAdd` uses typed parameter decoding: incompatible field types return
+`invalid params` errors, while empty/null parameters reach the existing
+`no servers to add` validation. Unknown fields remain accepted. The other MCP
+methods use lenient field access: missing/wrongly typed strings become empty,
+and missing/wrongly typed flags become false. `mcpParse` therefore reports its
+existing empty-snippet error when `text` is missing or not a string. Parsing
+does not save configuration or start a server.
 
 Servers come from `config/mcp.json` in the data dir (global) and
 `<folder>/.paladin/mcp.json` (folder), both in the common shape:
@@ -909,6 +954,29 @@ skipped.
 - IPC inputs are validated in main: guest views and
   `shell:openExternal` accept only `http(s)` URLs (plus `mailto:` for
   openExternal), and `views:setBounds` needs finite numbers.
+- `contracts/desktopBridge.d.ts` defines the renderer's desktop capabilities;
+  preload's exposed object is checked against it. Voice messages are declared
+  in `contracts/voice.d.ts`. These shared types do not replace runtime input
+  validation, and add no channels or runtime privileges.
+- `electron/trustedIpc.ts` gates main-window IPC against the current frame's
+  identity. `electron/browserIpc.ts` decodes user browser actions and fields;
+  browser execution/navigation policies remain in the browser modules.
+- Agent-browser actions include tabs/new_tab/switch_tab/close_tab, iframe paths,
+  scroll/check/uncheck/drag, upload/downloads/download, diagnostics, dialog,
+  viewport and handoff, in addition to the original actions. Browser requests
+  carry camelCase `tabId`, `framePath`, `targetSelector`, `deltaX`/`deltaY`,
+  `waitState`, `width`/`height`, `mobile`, `accept`, `downloadId` and upload
+  `files:[{name,mimeType,data}]` (base64 bytes). Transfers are limited to 8 MiB.
+  Download replies carry fileName/fileBase64; the core persists bytes in the
+  session's browser/downloads directory, so SSH mode does not expose desktop paths.
+- Trusted-renderer `browser:action(sessionId,args)` permits tabs, navigation,
+  viewport, diagnostics and dialogs. `browser:control(sessionId,"user"|"agent")`
+  changes ownership. A model cannot set the trusted `fromUser` flag; agent
+  actions fail during handoff until the user returns control. Browser events
+  include tabs `[{id,title,url,active}]`, control and any pending dialog.
+- Agent tabs share one ephemeral profile per session. Popup WebContents are
+  adopted into guarded views, preserving opener messaging. Only owned pages,
+  frames and workers reach the CDP bridge; no remote debugging port exists.
 - WebContentsViews (`views:*` IPC) back the side pane's web tabs and the
   agent browser. Personal web tabs can also open without a chat and use
   one shared persistent partition (`persist:paladin-sites`) so persistent

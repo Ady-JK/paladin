@@ -9,6 +9,7 @@ questions, notices), so every agent shares the app, its colours and its cards.
 core/internal/harness/                 the contract: Card, Question, Answer, Adapter
 core/internal/harness/codexadapter/    Codex → Paladin: pure translation, no I/O
 core/internal/codex/                   Codex's app-server protocol client (process, JSON-RPC)
+core/internal/runtime/harness.go       shared CLI selection, session creation/view and turn dispatch
 core/internal/runtime/codex*.go        turn plumbing: scheduling, persistence, approvals
 desktop-app/src/adapters/              shared agent UI (the question card) + one folder per agent
 desktop-app/src/adapters/codex/        what is Codex-specific in the interface
@@ -19,6 +20,32 @@ desktop-app/src/adapters/codex/        what is Codex-specific in the interface
 The adapter is **pure**. It reads the agent's JSON and returns what the conversation
 should show; it does not start processes, write the transcript or touch the UI.
 
+`runtime/harness.go` owns the entry points shared by Codex and Claude: locating
+the selected CLI, creating plain or worktree sessions, returning their session
+view and dispatching a turn to its stored harness. The agent-specific runtime
+files own streaming and turn processing, using their protocol client packages.
+These entry points preserve the same runtime APIs and persisted harness names.
+Adapter selection, asynchronous question replies and stored-history annotation
+also live there. The two adapters are stateless values selected by their exact
+stored names; an empty or unknown name has no adapter. There is no mutable
+registration map. Annotation leaves supplied rows unchanged and can reuse the
+input slice when no changes are needed.
+
+`runtime/session_sync.go` owns shared linked-history dispatch and background
+refresh delivery. `session_open_sync.go` owns per-session coalescing and the
+bounded deletion wait. Agent-specific reconciliation stays in
+`codex_sync.go` and `claude_sync.go`; the latter also projects Claude's saved
+entries for imports. These modules use the existing transcript store and
+persistence gates without adding another adapter interface.
+
+`runtime/claude_catalog.go` keeps CLI-discovered sign-in, models, folder
+commands, cache policy and warm-up scheduling together. Turn projection and
+session import/discovery use that existing API. Metadata reads retain their
+runtime-derived 45-second contexts and independent CLI cleanup. The private
+owner in `claude_warmup.go` registers scheduled warm-up callers before launch,
+seals admission and joins them after runtime cancellation. Stale-cache refresh
+workers retain their separate lifetime; see the resource map.
+
 | Adapter (`harness/<agent>adapter`) | Runtime (`runtime/<agent>*.go`) |
 |---|---|
 | item → card (`Card`, `Outcome`, `PatchCards`) | the turn loop, steering, stopping |
@@ -26,8 +53,8 @@ should show; it does not start processes, write the transcript or touch the UI.
 | settling a card from the conversation (`Annotate`) | approvals and the permission gate |
 | what a background command's lifecycle looks like | following a command after its turn |
 
-To add an agent: write `harness/<agent>adapter` implementing `harness.Adapter`, register
-it in `runtime/codex_adapt.go`'s `adapters` map, write the runtime plumbing for its
+To add an agent: write `harness/<agent>adapter` implementing `harness.Adapter`, add
+its stateless selector case in `runtime/harness.go`, write the runtime plumbing for its
 protocol, and add `desktop-app/src/adapters/<agent>/` for anything only it needs (a
 model list, a skill menu). The question card, the shell card and the diff cards are
 already drawn for any agent.
@@ -36,7 +63,7 @@ already drawn for any agent.
 
 | Card name | Drawn as | Result |
 |---|---|---|
-| `agent_question` | an inline form: the questions, their suggested options, a free-text field, one Send | `{status:"pending"}`, then `{status:"answered",answers:[{question,answer}]}` |
+| `agent_question` | a collapsible form pinned above the selected conversation's composer until answered; returns collapsed to its transcript position after answering | `{status:"pending"}`, then `{status:"answered",answers:[{question,answer}]}` |
 | `shell` | the terminal card | `{status:"running",output}` + `background:true` in its arguments while it runs after its turn, then `{status,exit_code,output}`; `unknown` when its outcome cannot be known |
 | `write`, `edit`, `delete`, `apply_patch` | the file and diff cards | what the change did |
 | `mcp__<server>__<tool>`, `web_search`, `view_image`, `image_generation`, `codex_<tool>` | the generic card | the call's result |
@@ -119,6 +146,17 @@ acknowledged turns while a local turn still waiting to flush stays intact. A lat
 probe avoids fetching the whole conversation when nothing changes; a periodic full
 check also catches updates to earlier turns, such as a background command finishing.
 Paladin's running turns keep ownership of their transcript and live event stream.
+
+Saved Codex history reuses the live item handlers to build transcript rows.
+`runtime/codex_events.go` owns that runtime projection: message completion,
+reasoning boundaries, tool activity and transcript rows. It uses the pure
+`codexadapter` for card translation. Turn startup, stream cancellation,
+steering and approval requests remain in `runtime/codex.go`; extracting the
+handlers does not create another event queue or lifetime owner.
+Its `codexRun` receives a discard function for UI events; live runs receive a
+blocking send to their existing output channel. Session stamping remains in
+`send`, before either delivery path. Replay collects rows directly, without an
+event-drain worker or completion handshake.
 
 ## Codex: what is translated
 

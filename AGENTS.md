@@ -28,7 +28,8 @@ WebSocket. `README.md`, `core/README.md` and `desktop-app/README.md` describe th
 | `desktop-app/PROTOCOL.md` | The wire spec; the READMEs describe the architecture |
 | `core/bin/`, `desktop-app/{dist,dist-electron,release}/` | Build output — never committed |
 
-No CI config exists in the repo; `make test` and `make lint` are the only gates.
+CI is outside the current roadmap. `make check` runs the local `make lint` and
+`make test` gates in order, stopping on failure.
 
 ## Commands
 
@@ -61,13 +62,14 @@ Build a release (static stripped sidecar + electron-builder → `desktop-app/rel
 
 ```sh
 make app                          # runs make clean first
-cd desktop-app && pnpm build      # UI only
+cd desktop-app && pnpm build:renderer  # renderer only
 ```
 
 Lint / format / type-check:
 
 ```sh
 make lint         # golangci-lint + deadcode, then eslint + knip + prettier --check
+make check        # local lint and test gates, stopping on failure
 make fmt          # golangci-lint fmt (gofmt+goimports), then prettier --write
 cd desktop-app && pnpm typecheck  # tsc src+electron, then tsc -p e2e/tsconfig.json
 ```
@@ -133,8 +135,10 @@ in the tabs layout. Web tabs share one persistent `persist:paladin-sites` partit
 logins and Google SSO survive restarts. Each open tab keeps its renderer alive while
 hidden; closing the tab (or reloading the renderer) destroys the view. `views:state`
 feeds the live page title, address bar and back/forward buttons. The agent's **local
-browser** is a separate `browser` tab with an empty per-session in-memory profile, the
-element picker and pass-to-agent. Conversation `https` links open web tabs; localhost
+browser** is a separate `browser` pane with tabs/popups sharing an empty per-session
+in-memory profile, the element picker and pass-to-agent. The browser also supports
+iframe targeting, transfers, dialogs, diagnostics, viewport emulation and explicit
+user/agent handoff; see `docs/AGENT-BROWSER.md`. Conversation `https` links open web tabs; localhost
 links open the local browser. The local browser has no remote-debugging port: Playwright's
 `connectOverCDP(transport)` talks to `electron/cdpBridge.ts`, which forwards CDP to each
 agent-browser page's `webContents.debugger` and answers the browser-level calls itself.
