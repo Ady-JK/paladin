@@ -167,3 +167,79 @@ test("background agent browsing is indicated in its chat without switching chats
   await row.locator('[data-session="background-chat"]').click();
   await expect(page.locator('#paneTabs [data-browser="background-chat"]')).toBeVisible();
 });
+
+test("agent browser tabs, viewport, diagnostics and handoff controls route to the selected session", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    const w = window as any;
+    const sessionId = w.__e2eSubmits[0].sessionId;
+    w.__browserActions = [];
+    w.paladin.browser.action = async (id: string, args: any) => {
+      w.__browserActions.push({ sessionId: id, ...args });
+      return { console: [{ type: "log", text: "fixture console" }], network: [] };
+    };
+    w.paladin.browser.control = async (id: string, control: string) => {
+      w.__browserActions.push({ sessionId: id, control });
+      w.__e2eHub.emit({ event: "browser/control", sessionId: id, control });
+      return true;
+    };
+    w.__e2eHub.emit({
+      event: "browser/opened",
+      sessionId,
+      url: "http://localhost:8080",
+      tabs: [
+        { id: "tab-1", title: "Local app", url: "http://localhost:8080", active: true },
+        { id: "tab-2", title: "Preview", url: "http://localhost:8080/preview", active: false },
+      ],
+    });
+  });
+  const pane = page.locator(".pane-browser");
+  await pane.getByRole("tab", { name: "Preview" }).click();
+  await pane.getByRole("button", { name: "Take control", exact: true }).click();
+  await expect(pane.getByRole("button", { name: "Return to agent", exact: true })).toBeVisible();
+  await pane.getByRole("button", { name: "Return to agent", exact: true }).click();
+  await pane.getByRole("combobox", { name: "Browser viewport" }).selectOption("390,844");
+  await pane.getByRole("button", { name: "Console & network" }).click();
+  await expect(pane.locator(".browser-diagnostics")).toContainText("fixture console");
+  await expect(pane.locator(".browser-diagnostic-row")).toHaveCount(1);
+  const actions = await page.evaluate(() => (window as any).__browserActions);
+  expect(actions).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ action: "switch_tab", tabId: "tab-2" }),
+      expect.objectContaining({ control: "user" }),
+      expect.objectContaining({ control: "agent" }),
+      expect.objectContaining({ action: "viewport", width: 390, height: 844, mobile: true }),
+    ]),
+  );
+  expect(actions.every((action: any) => Boolean(action.sessionId))).toBe(true);
+  await page.screenshot({ path: "../tmp/agent-browser-controls.png" });
+});
+
+test("pending browser dialogs stay above the page and use trusted response controls", async ({ page }) => {
+  await page.evaluate(() => {
+    const w = window as any;
+    const sessionId = w.__e2eSubmits[0].sessionId;
+    w.__browserActions = [];
+    w.paladin.browser.action = async (id: string, args: any) => {
+      w.__browserActions.push({ sessionId: id, ...args });
+      w.__e2eHub.emit({ event: "browser/dialog", sessionId: id, dialog: null });
+    };
+    w.__e2eHub.emit({ event: "browser/opened", sessionId, url: "http://localhost:8080" });
+    w.__e2eHub.emit({
+      event: "browser/dialog",
+      sessionId,
+      dialog: { type: "prompt", message: "<b>Your name?</b>", defaultValue: "Ada" },
+    });
+  });
+  const dialog = page.locator(".browser-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator("p")).toHaveText("prompt: <b>Your name?</b>");
+  await expect(dialog.locator("b")).toHaveCount(0);
+  await dialog.getByRole("textbox", { name: "Dialog response" }).fill("Grace");
+  await dialog.getByRole("button", { name: "Accept", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  expect(await page.evaluate(() => (window as any).__browserActions)).toEqual([
+    expect.objectContaining({ action: "dialog", accept: true, text: "Grace" }),
+  ]);
+});

@@ -5,25 +5,29 @@
 // against is a page left behind by an animation: a view does not inherit a
 // CSS transition, so without per-frame repositioning it stays at its old
 // rectangle and sticks out past the panel it belongs to.
-import { _electron as electron, expect, test } from "@playwright/test";
+import { _electron as electron, expect, test, type ElectronApplication } from "@playwright/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { startNativeCatalog } from "./nativeCatalog";
 
 test("native website follows its surface in split and full layouts at different zoom levels", async () => {
   test.setTimeout(60_000);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "paladin-web-bounds-"));
-  const app = await electron.launch({
-    args: [".", `--user-data-dir=${path.join(root, "profile")}`, "--disable-gpu"],
-    cwd: path.resolve(__dirname, ".."),
-    env: {
-      ...process.env,
-      PALADIN_DATA_DIR: path.join(root, "data"),
-      PALADIN_KEYSTORE: "memory",
-      ELECTRON_START_URL: "http://localhost:5173",
-    },
-  });
+  let app: ElectronApplication | undefined;
+  let closeCatalog: (() => Promise<void>) | undefined;
   try {
+    closeCatalog = await startNativeCatalog(path.join(root, "data"));
+    app = await electron.launch({
+      args: [".", `--user-data-dir=${path.join(root, "profile")}`, "--disable-gpu"],
+      cwd: path.resolve(__dirname, ".."),
+      env: {
+        ...process.env,
+        PALADIN_DATA_DIR: path.join(root, "data"),
+        PALADIN_KEYSTORE: "memory",
+        ELECTRON_START_URL: "http://localhost:5173",
+      },
+    });
     const page = await app.firstWindow();
     await page.locator("#modeBrowserBtn").click();
     await expect(page.locator("#browserView")).toBeVisible();
@@ -56,7 +60,7 @@ test("native website follows its surface in split and full layouts at different 
               const r = el.getBoundingClientRect();
               return { x: r.x, y: r.y, width: r.width, height: r.height };
             });
-            const bounds = await app.evaluate(({ BrowserWindow }) => {
+            const bounds = await app!.evaluate(({ BrowserWindow }) => {
               const children = BrowserWindow.getAllWindows()[0].contentView.children;
               return children[children.length - 1]?.getBounds() ?? { x: 0, y: 0, width: 0, height: 0 };
             });
@@ -70,8 +74,15 @@ test("native website follows its surface in split and full layouts at different 
       await page.locator("#modeAgentBtn").click();
     }
   } finally {
-    await app.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    try {
+      await app?.close();
+    } finally {
+      try {
+        await closeCatalog?.();
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
   }
 });
 
@@ -100,17 +111,20 @@ test("the native page keeps up with its surface while a panel slides", async () 
   // be repositioned every frame the surface moves.
   test.setTimeout(90_000);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "paladin-anim-bounds-"));
-  const app = await electron.launch({
-    args: [".", `--user-data-dir=${path.join(root, "profile")}`, "--disable-gpu"],
-    cwd: path.resolve(__dirname, ".."),
-    env: {
-      ...process.env,
-      PALADIN_DATA_DIR: path.join(root, "data"),
-      PALADIN_KEYSTORE: "memory",
-      ELECTRON_START_URL: "http://localhost:5173",
-    },
-  });
+  let app: ElectronApplication | undefined;
+  let closeCatalog: (() => Promise<void>) | undefined;
   try {
+    closeCatalog = await startNativeCatalog(path.join(root, "data"));
+    app = await electron.launch({
+      args: [".", `--user-data-dir=${path.join(root, "profile")}`, "--disable-gpu"],
+      cwd: path.resolve(__dirname, ".."),
+      env: {
+        ...process.env,
+        PALADIN_DATA_DIR: path.join(root, "data"),
+        PALADIN_KEYSTORE: "memory",
+        ELECTRON_START_URL: "http://localhost:5173",
+      },
+    });
     const page = await app.firstWindow();
     await page.locator("#modeBrowserBtn").click();
     await expect(page.locator("#browserView")).toBeVisible();
@@ -128,7 +142,7 @@ test("the native page keeps up with its surface while a panel slides", async () 
     await expect(page.locator("#modeAgentBtn")).toHaveAttribute("aria-selected", "true");
     // Wait for the page to be up at its final width, not mid-attach, or the
     // "it widened" assertion below compares against a half-placed view.
-    await expect.poll(() => boundsOf(app).then((b) => b[2])).toBeGreaterThan(400);
+    await expect.poll(() => boundsOf(app!).then((b) => b[2])).toBeGreaterThan(400);
 
     // Record every rectangle the page is actually given while the drawer
     // opens. Reading them from the main process afterwards keeps the trace
@@ -172,7 +186,14 @@ test("the native page keeps up with its surface while a panel slides", async () 
     expect(Math.abs(moves.settled.x - after[0])).toBeLessThan(3);
     expect(after[0]).toBeGreaterThan(before + 50);
   } finally {
-    await app.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    try {
+      await app?.close();
+    } finally {
+      try {
+        await closeCatalog?.();
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
   }
 });

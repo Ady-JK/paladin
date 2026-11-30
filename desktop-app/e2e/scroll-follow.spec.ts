@@ -214,6 +214,55 @@ test("a wheel event that cannot move the transcript never shows a false jump but
   await expect(page.locator("#jumpLatestBtn")).toBeHidden();
 });
 
+for (const kind of ["wheel", "touch"] as const) {
+  test(`a late-cancelled ${kind} gesture keeps following subsequent output`, async ({ page }) => {
+    await startStream(page);
+    await streamAnswer(page, 25);
+    await expect.poll(() => fromBottom(page)).toBeLessThan(2);
+    const prevented = await page.locator("#chatView").evaluate((el, kind) => {
+      const type = kind === "wheel" ? "wheel" : "touchmove";
+      // Run after the view's input listener, including its bubble phase.
+      document.addEventListener(type, (event) => event.preventDefault(), { once: true, passive: false });
+      let event: Event;
+      if (kind === "wheel") {
+        event = new WheelEvent("wheel", { deltaY: -20, bubbles: true, cancelable: true });
+      } else {
+        const touch = (clientY: number): Touch => new Touch({ identifier: 1, target: el, clientY });
+        el.dispatchEvent(new TouchEvent("touchstart", { touches: [touch(100)], bubbles: true }));
+        event = new TouchEvent("touchmove", { touches: [touch(120)], bubbles: true, cancelable: true });
+      }
+      el.dispatchEvent(event);
+      return event.defaultPrevented;
+    }, kind);
+    expect(prevented).toBe(true);
+    await streamAnswer(page, 10);
+    await expect.poll(() => fromBottom(page)).toBeLessThan(2);
+    await expect(page.locator("#jumpLatestBtn")).toBeHidden();
+  });
+}
+
+test("a cancelled native wheel keeps following subsequent output", async ({ page }) => {
+  await startStream(page);
+  await streamAnswer(page, 25);
+  await expect.poll(() => fromBottom(page)).toBeLessThan(2);
+  await page.locator("#chatView").evaluate((el) => {
+    document.addEventListener(
+      "wheel",
+      (event) => {
+        event.preventDefault();
+        (el as HTMLElement).dataset.cancelledWheel = String(event.defaultPrevented);
+      },
+      { once: true, passive: false },
+    );
+  });
+  await page.locator("#chatView").hover();
+  await page.mouse.wheel(0, -20);
+  await expect(page.locator("#chatView")).toHaveAttribute("data-cancelled-wheel", "true");
+  await streamAnswer(page, 10);
+  await expect.poll(() => fromBottom(page)).toBeLessThan(2);
+  await expect(page.locator("#jumpLatestBtn")).toBeHidden();
+});
+
 test("sending a message brings a scrolled-up reader to the new turn", async ({ page }) => {
   await startStream(page);
   await streamAnswer(page, 30);

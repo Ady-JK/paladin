@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { showSidebar } from "./drawer";
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript({ path: "e2e/paladin-stub.js" });
@@ -28,13 +29,13 @@ async function holdTurn(page: Page, result = '{"status":"pending"}'): Promise<vo
 async function ask(page: Page): Promise<void> {
   await page.fill("#promptInput", "ask me something");
   await page.click("#sendBtn");
-  await expect(page.locator("#messages .agent-q")).toBeVisible();
+  await expect(page.locator(".agent-q")).toBeVisible();
 }
 
-test("a question the agent asked is an inline form, and the work goes on around it", async ({ page }) => {
+test("an unanswered question stays above the composer while work continues", async ({ page }) => {
   await holdTurn(page);
   await ask(page);
-  const card = page.locator("#messages .agent-q");
+  const card = page.locator(".agent-q");
   await expect(card).toHaveAttribute("data-state", "pending");
   await expect(card.locator(".agent-q-opt").first()).toHaveAttribute("data-number", "1");
   await expect(card).toContainText("Pick an option");
@@ -51,7 +52,7 @@ test("a question the agent asked is an inline form, and the work goes on around 
 test("answering during the turn sends the answers, which steer the turn", async ({ page }) => {
   await holdTurn(page);
   await ask(page);
-  const card = page.locator("#messages .agent-q");
+  const card = page.locator(".agent-q");
   await card.locator(".agent-q-opt", { hasText: "B" }).click();
   await expect(card.locator(".agent-q-opt.is-picked")).toHaveText("B");
   await card.locator('.agent-q-item[data-q="1"] .agent-q-input').fill("because");
@@ -79,7 +80,7 @@ test("answering during the turn sends the answers, which steer the turn", async 
 test("typing your own answer replaces the picked option", async ({ page }) => {
   await holdTurn(page);
   await ask(page);
-  const card = page.locator("#messages .agent-q");
+  const card = page.locator(".agent-q");
   await card.locator('.agent-q-item[data-q="0"] .agent-q-input').fill("my own");
   await expect(card.locator('.agent-q-item[data-q="0"] .agent-q-opt.is-picked')).toHaveCount(0);
   await card.locator('.agent-q-item[data-q="1"] .agent-q-input').fill("why not");
@@ -92,7 +93,7 @@ test("a failed answer says so and leaves the question open", async ({ page }) =>
   await holdTurn(page);
   await page.evaluate(() => ((window as any).__e2eAnswerFails = "the session is busy"));
   await ask(page);
-  const card = page.locator("#messages .agent-q");
+  const card = page.locator(".agent-q");
   await card.locator('.agent-q-item[data-q="1"] .agent-q-input').fill("because");
   await card.locator(".agent-q-send").click();
   await expect(page.locator("#toast")).toContainText("the session is busy");
@@ -145,8 +146,8 @@ test("history shows a pending question as open and an answered one as settled", 
   await expect(page.locator("#promptInput")).toBeVisible();
   await page.evaluate(() => document.querySelector<HTMLElement>("#agentTab")?.click());
   await page.locator("#sessionList .session-pick", { hasText: "questions" }).first().click();
-  const open = page.locator('#messages .agent-q[data-call="call_open"]');
-  const done = page.locator('#messages .agent-q[data-call="call_done"]');
+  const open = page.locator('.agent-q[data-call="call_open"]');
+  const done = page.locator('.agent-q[data-call="call_done"]');
   await expect(open).toHaveAttribute("data-state", "pending");
   await expect(open.locator(".agent-q-send")).toBeEnabled();
   await expect(done).toHaveAttribute("data-state", "answered");
@@ -158,7 +159,17 @@ test("history shows a pending question as open and an answered one as settled", 
     const h = (window as any).__e2eHub;
     h.emit({ event: "session/refresh", sessionId: "sess-q-1", turnId: "" });
   });
-  await expect(page.locator('#messages .agent-q[data-call="call_open"] .agent-q-input')).toHaveValue("a draft");
+  await expect(page.locator('.agent-q[data-call="call_open"] .agent-q-input')).toHaveValue("a draft");
+  await page.locator("#agentQuestionDock .agent-q summary").click();
+  await showSidebar(page);
+  await page.locator('#sessionList [data-session="sess-notify-1"]').first().click();
+  await expect(page.locator("#agentQuestionDock")).toBeHidden();
+  await showSidebar(page);
+  await page.locator('#sessionList [data-session="sess-q-1"]').first().click();
+  await expect(page.locator("#agentQuestionDock .agent-q")).toBeVisible();
+  await expect(page.locator("#agentQuestionDock .agent-q-items")).toBeHidden();
+  await page.locator("#agentQuestionDock summary").click();
+  await expect(page.locator("#agentQuestionDock .agent-q-input")).toHaveValue("a draft");
 });
 
 test("a session/refresh settles a background command's card", async ({ page }) => {
@@ -205,4 +216,30 @@ test("a session/refresh settles a background command's card", async ({ page }) =
     w.__e2eHub.emit({ event: "session/refresh", sessionId: "sess-bg-1", turnId: "" });
   });
   await expect(page.locator("#messages .term-status")).toHaveText("exit 0");
+});
+
+test("questions collapse without losing drafts and stay visible while reading earlier context", async ({ page }) => {
+  await holdTurn(page);
+  await ask(page);
+  const card = page.locator("#agentQuestionDock .agent-q");
+  await expect(card).toBeVisible();
+  await card.locator('.agent-q-item[data-q="1"] .agent-q-input').fill("my draft");
+  await card.locator("summary").click();
+  await expect(card.locator(".agent-q-items")).toBeHidden();
+  await expect(card.locator("summary")).toContainText("waiting for you");
+  await page.locator("#messages").evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await expect(card.locator("summary")).toBeInViewport();
+  await expect(page.locator("#promptInput")).toBeEditable();
+  await card.locator("summary").click();
+  await expect(card.locator('.agent-q-item[data-q="1"] .agent-q-input')).toHaveValue("my draft");
+  await page.screenshot({ path: "../tmp/codex-question-dock.png" });
+  await card.locator(".agent-q-send").click();
+  await expect(page.locator("#agentQuestionDock")).toBeHidden();
+  const answered = page.locator('#messages .agent-q[data-call="call_1"]');
+  await expect(answered).toHaveAttribute("data-state", "answered");
+  await expect(answered.locator(".agent-q-items")).toBeHidden();
+  await answered.locator("summary").click();
+  await expect(answered.locator(".agent-q-answer").last()).toHaveText("my draft");
 });

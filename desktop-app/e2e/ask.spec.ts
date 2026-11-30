@@ -193,3 +193,18 @@ test("a multiple-choice question takes several options plus free text", async ({
   const answers = await page.evaluate(() => (window as any).__e2eAskAnswers);
   expect(answers).toEqual([{ question: "Which checks?", answer: "lint, bench, fuzz", selected: ["lint", "bench"] }]);
 });
+
+test("the blocking question can collapse for reading context without answering or cancelling", async ({ page }) => {
+  await stubAskTurn(page);
+  await page.fill("#promptInput", "ship it");
+  await page.click("#sendBtn");
+  const modal = page.locator("#askModal");
+  await expect(modal).toBeVisible();
+  await modal.getByRole("button", { name: "Hide questions" }).click();
+  await expect(modal.locator('[data-ask="body"]')).toBeHidden();
+  await page.keyboard.press("ArrowRight");
+  expect(await page.evaluate(() => (window as any).__e2eAskAnswers)).toBeNull();
+  expect(await page.evaluate(() => (window as any).__e2eAskCancelled)).toBeNull();
+  await modal.getByRole("button", { name: "Show questions" }).click();
+  await expect(modal.locator('[data-ask="body"]')).toContainText("Deploy where?");
+});

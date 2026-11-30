@@ -176,7 +176,9 @@ for (const finalReply of [true, false]) {
       ...(finalReply ? [{ role: "assistant", content: "Done.", createdAt: at }] : []),
     ]);
     for (const selector of [".visual-card", ".findings-card", ".agent-q"]) {
-      await expect(page.locator(`#messages ${selector}`)).toBeVisible();
+      await expect(
+        page.locator(selector === ".agent-q" ? "#agentQuestionDock .agent-q" : `#messages ${selector}`),
+      ).toBeVisible();
       await expect(page.locator(`#messages .worked-body ${selector}`)).toHaveCount(0);
     }
     await expect(page.locator("details.worked-fold")).toHaveCount(finalReply ? 1 : 0);

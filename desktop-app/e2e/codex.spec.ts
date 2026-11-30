@@ -346,9 +346,45 @@ test("the slash palette in Codex mode lists Codex's commands", async ({ page }) 
   expect(names).not.toContain("skill");
 });
 
+for (const viaNew of [false, true]) {
+  test(`a goal can be the first message in a ${viaNew ? "/new" : "fresh"} Codex session`, async ({ page }) => {
+    await startCodexSession(page);
+    if (viaNew) {
+      await page.fill("#promptInput", "hello");
+      await page.click("#sendBtn");
+      await expect(page.locator("#messages")).toContainText("Stub reply to: hello");
+      await page.fill("#promptInput", "/new");
+      await page.keyboard.press("Enter");
+      await expect(page.locator("#messages .bubble-user")).toHaveCount(0);
+    }
+
+    await page.fill("#promptInput", "/goal all tests pass");
+    await page.keyboard.press("Enter");
+    await expect(page.locator("#messages")).toContainText("Stub reply to: /goal all tests pass");
+    await expect(page.locator("#promptInput")).toHaveValue("");
+    const submits = await page.evaluate(() => (window as any).__e2eSubmits);
+    expect(submits).toHaveLength(viaNew ? 2 : 1);
+    expect(submits.at(-1)).toMatchObject({ message: "/goal all tests pass", provider: "codex" });
+    expect(submits.at(-1).sessionId).toBeTruthy();
+    const opens = await page.evaluate(() => (window as any).__e2eOpens);
+    const created = opens.filter((open: { sessionId?: string }) => !open.sessionId);
+    expect(created).toHaveLength(viaNew ? 2 : 1);
+    expect(created.at(-1)).toMatchObject({ harness: "codex" });
+  });
+}
+
+test("Codex commands requiring an existing session still preserve the draft", async ({ page }) => {
+  await startCodexSession(page);
+  await page.fill("#promptInput", "/compact");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#promptInput")).toHaveValue("/compact");
+  await expect(page.locator("#messages .bubble-user")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__e2eSubmits ?? [])).toHaveLength(0);
+});
+
 test("Codex's own commands reach the core as the message", async ({ page }) => {
   await startCodexSession(page);
-  // The first message opens the session; commands need one.
+  // Exercise the full command set in an established session, too.
   await page.fill("#promptInput", "hello");
   await page.click("#sendBtn");
   await expect(page.locator("#messages")).toContainText("Stub reply to: hello");

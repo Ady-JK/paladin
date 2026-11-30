@@ -3,7 +3,7 @@ import type { WebContents } from "electron";
 import { DebuggerHub } from "../electron/cdpBridge";
 
 type Message = Record<string, unknown>;
-type Sent = { method: string; params?: object; sessionId?: string };
+type Sent = { method: string; params?: object | undefined; sessionId?: string | undefined };
 
 // FakeContents stands in for a WebContents: it records what reaches the
 // debugger and lets a test inject debugger events.
@@ -282,7 +282,7 @@ test("newCDPSession's browser session can attach registered pages and nothing mo
   expect(page.sent.map((s) => s.method)).toEqual(["Target.getTargetInfo"]); // registration only
 });
 
-test("runIfWaitingForDebugger is acknowledged without reaching the debugger (nothing ever waits)", async () => {
+test("registered pages are already running and do not need a debugger resume", async () => {
   const hub = new DebuggerHub();
   const page = new FakeContents("TA");
   await hub.register(page.asContents());
@@ -309,4 +309,46 @@ test("runIfWaitingForDebugger on a child session is acknowledged too", async () 
   page.sent.length = 0;
   expect((await call("Runtime.runIfWaitingForDebugger", {}, "CHILD1")).error).toBeUndefined();
   expect(page.sent).toEqual([]);
+});
+
+test("a popup paused by its opener is released for independent registration", async () => {
+  const hub = new DebuggerHub();
+  const page = new FakeContents("TA");
+  await hub.register(page.asContents());
+  const { call, events, settle } = connect(hub);
+  await call("Target.setAutoAttach", { autoAttach: true });
+  await settle();
+  page.sent.length = 0;
+  page.emit("Target.attachedToTarget", {
+    sessionId: "POPUP",
+    targetInfo: { type: "page", targetId: "TB" },
+    waitingForDebugger: true,
+  });
+  await settle();
+  expect(page.sent).toContainEqual({ method: "Runtime.runIfWaitingForDebugger", params: {}, sessionId: "POPUP" });
+  expect(
+    events.filter((event) => event.method === "Target.attachedToTarget" && (event.params as any).sessionId === "POPUP"),
+  ).toHaveLength(0);
+});
+
+test("paused iframe and worker sessions resume through their owning page only", async () => {
+  const hub = new DebuggerHub();
+  const page = new FakeContents("TA");
+  const other = new FakeContents("TB");
+  await hub.register(page.asContents());
+  await hub.register(other.asContents());
+  const { call, settle } = connect(hub);
+  await call("Target.setAutoAttach", { autoAttach: true });
+  for (const type of ["iframe", "worker"]) {
+    page.emit("Target.attachedToTarget", { sessionId: type, targetInfo: { type }, waitingForDebugger: true });
+    await settle();
+    page.sent.length = 0;
+    other.sent.length = 0;
+    expect((await call("Runtime.runIfWaitingForDebugger", {}, type)).error).toBeUndefined();
+    expect(page.sent).toEqual([{ method: "Runtime.runIfWaitingForDebugger", params: {}, sessionId: type }]);
+    expect(other.sent).toEqual([]);
+    page.sent.length = 0;
+    await call("Runtime.runIfWaitingForDebugger", {}, type);
+    expect(page.sent).toEqual([]);
+  }
 });

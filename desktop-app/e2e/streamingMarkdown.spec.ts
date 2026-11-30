@@ -3,6 +3,7 @@ import { expect, test } from "@playwright/test";
 test.beforeEach(async ({ page }) => {
   await page.addInitScript({ path: "e2e/paladin-stub.js" });
   await page.goto("/");
+  await expect(page.locator("#promptInput")).toBeVisible();
 });
 
 test("streamed Markdown matches the full renderer at every chunk boundary", async ({ page }) => {

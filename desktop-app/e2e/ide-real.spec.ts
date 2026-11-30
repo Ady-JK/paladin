@@ -81,6 +81,9 @@ process.stdin.on('data', chunk => {
   });
   await page.addInitScript({ path: "e2e/paladin-stub.js" });
   await page.addInitScript((workspace) => {
+    // Each reload below explicitly enters IDE from Agent mode. Layout and
+    // explorer settings still come from the real sidecar's persisted files.
+    localStorage.setItem("paladin.appMode", "agent");
     window.addEventListener("DOMContentLoaded", () => {
       const w = window as any;
       const fallback = w.__paladinBaseInvoke;
@@ -149,7 +152,7 @@ process.stdin.on('data', chunk => {
     await workspaceSearch.getByRole("button", { name: "Search", exact: true }).click();
     await workspaceSearch.getByRole("button", { name: /example.go:1/ }).click();
     await expect(page.locator("#ideEditor .cm-content")).toContainText("package main");
-    await page.locator("#ideExplorerToggle").click();
+    if (await page.locator(".ide-explorer").isHidden()) await page.locator("#ideExplorerToggle").click();
     await page.locator("#ideTree").getByRole("button", { name: "problems.fake", exact: true }).click();
     await page.locator("#ideFileTabs .ide-tab-select").filter({ hasText: "example.go" }).click();
     await writeFile(problemFile, "external background edit\n");

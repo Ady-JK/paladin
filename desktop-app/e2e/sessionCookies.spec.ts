@@ -48,3 +48,17 @@ test("an insecure cookie is written back over http, and an empty host is skipped
   expect(persistentCookie(cookie({ secure: false }), NOW)!.url).toBe("http://example.com/app");
   expect(persistentCookie(cookie({ domain: "" }), NOW)).toBeNull();
 });
+
+test("flags the browser did not report are left out rather than sent as undefined", () => {
+  const bare = cookie();
+  delete bare.secure;
+  delete bare.httpOnly;
+  const set = persistentCookie(bare, NOW)!;
+  expect(set).not.toHaveProperty("secure");
+  expect(set).not.toHaveProperty("httpOnly");
+  expect(set.url).toBe("http://example.com/app");
+  expect(persistentCookie(cookie({ secure: false, httpOnly: false }), NOW)).toMatchObject({
+    secure: false,
+    httpOnly: false,
+  });
+});
