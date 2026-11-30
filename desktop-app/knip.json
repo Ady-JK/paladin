@@ -1,5 +1,11 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": ["src/styles.css", "electron/main.ts", "electron/preload.ts", "e2e/**/*.spec.ts"],
-  "project": ["src/**/*.{ts,css}", "electron/**/*.ts", "e2e/**/*.ts"]
+  "entry": [
+    "src/styles.css",
+    "electron/main.ts",
+    "electron/preload.ts",
+    "electron/browserPreload.ts",
+    "e2e/**/*.spec.ts"
+  ],
+  "project": ["src/**/*.{ts,css}", "electron/**/*.ts", "contracts/**/*.d.ts", "e2e/**/*.ts"]
 }

@@ -49,6 +49,18 @@ A line is re-sent only when the library reports it changed; completed lines
 never change again. The renderer keeps the lines by index, shows the last
 incomplete one as live text, and inserts the finished lines on `stopped`.
 
+Stopping detaches the active stream before its synchronous final flush. If that
+flush throws, the worker still attempts to close the detached stream and reports
+the original error. A secondary cleanup failure is logged; it does not replace
+the flush error. A successful flush followed by a close failure continues to
+report the close error. Neither failure emits `stopped`, and the loaded model
+remains available for the next take.
+
+`pnpm test:unit` includes worker-source tests with a controlled transcriber for
+flush ordering, error cleanup, line-index reset and warm-model reuse. The native
+`e2e/voiceElectron.spec.ts` separately exercises the bundled WASM binding through
+Electron preload/main IPC with synthetic silence, without recording a microphone.
+
 ## Building
 
 `make voice` runs `desktop-app/scripts/voice-assets.mjs`, which:

@@ -5,6 +5,7 @@
     "moduleResolution": "Node",
     "esModuleInterop": true,
     "noEmit": false,
+    "noUncheckedIndexedAccess": true,
     "allowImportingTsExtensions": false,
     "outDir": "dist-electron",
     "rootDir": "electron",

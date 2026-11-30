@@ -1,6 +1,6 @@
 {
   "name": "paladin-desktop",
-  "version": "0.10.167",
+  "version": "0.10.192",
   "private": true,
   "description": "Paladin desktop (Electron + agent-host sidecar)",
   "author": "paladin",
@@ -18,6 +18,8 @@
     "lint": "eslint . && knip && prettier --check .",
     "fmt": "prettier --write .",
     "test:build": "node --test scripts/bundle-playwright.test.mjs scripts/repair-pnpm-links.test.mjs",
+    "test:unit": "node --test scripts/preload.test.mjs scripts/renderer-boundary.test.mjs scripts/main-ipc.test.mjs scripts/core-host.test.mjs scripts/transcript-follow.test.mjs scripts/host-events.test.mjs scripts/host-event-delivery.test.mjs scripts/ipc-contracts.test.mjs scripts/browser-requests.test.mjs scripts/browser-ipc.test.mjs scripts/browser-prompt.test.mjs scripts/desktop-events.test.mjs scripts/sidecar-protocol.test.mjs scripts/voice-manager.test.mjs scripts/voice-models.test.mjs scripts/voice-worker.test.mjs scripts/secret-scan.test.mjs",
+    "test:browser": "pnpm build:electron && node scripts/browser-smoke.mjs",
     "test:e2e": "playwright test"
   },
   "dependencies": {

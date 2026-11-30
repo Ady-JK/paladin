@@ -93,14 +93,14 @@ function emitLine(line, complete) {
   send(event);
 }
 
-function closeStream() {
-  if (!stream) return;
+function closeStream(target = stream) {
+  if (!target) return;
   try {
-    stream.close();
+    target.close();
   } catch (error) {
     log(`close: ${error instanceof Error ? error.message : String(error)}`);
   }
-  stream = null;
+  if (stream === target) stream = null;
 }
 
 async function load(message) {
@@ -151,7 +151,13 @@ function stop() {
   }
   const finishing = stream;
   stream = null;
-  finishing.stop();
+  try {
+    finishing.stop();
+  } catch (error) {
+    // A failed final flush still owns a stream; preserve its error if cleanup fails too.
+    closeStream(finishing);
+    throw error;
+  }
   finishing.close();
   send({ event: "stopped" });
 }
