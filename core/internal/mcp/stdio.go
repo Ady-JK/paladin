@@ -26,6 +26,7 @@ type stdioTransport struct {
 	stdin   *os.File
 	writeMu sync.Mutex
 	exited  chan struct{}
+	cleaned chan struct{}
 
 	closeOnce sync.Once
 }
@@ -63,7 +64,7 @@ func startStdio(cfg ServerConfig, deliver func([]byte), fail func(error), logLin
 	// The child holds its own copies now.
 	closeAll(inR, outW, errW)
 
-	t := &stdioTransport{cmd: cmd, stdin: inW, exited: make(chan struct{})}
+	t := &stdioTransport{cmd: cmd, stdin: inW, exited: make(chan struct{}), cleaned: make(chan struct{})}
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -98,6 +99,9 @@ func startStdio(cfg ServerConfig, deliver func([]byte), fail func(error), logLin
 		// Grandchildren (npx -> node) may outlive the leader.
 		killGroup(cmd)
 		_ = t.stdin.Close()
+		// Close joins resource cleanup, independently of failure delivery and
+		// readers whose callbacks may themselves call Close.
+		close(t.cleaned)
 		if werr == nil {
 			werr = errors.New("exited")
 		}
@@ -164,15 +168,15 @@ func (t *stdioTransport) send(ctx context.Context, msg []byte) error {
 func (t *stdioTransport) close() error {
 	t.closeOnce.Do(func() {
 		_ = t.stdin.Close()
-		if waitFor(t.exited, time.Second) {
+		if t.waitStopped(time.Second) {
 			return
 		}
 		terminateGroup(t.cmd)
-		if waitFor(t.exited, 2*time.Second) {
+		if t.waitStopped(2 * time.Second) {
 			return
 		}
 		killGroup(t.cmd)
-		waitFor(t.exited, 2*time.Second)
+		t.waitStopped(2 * time.Second)
 	})
 	return nil
 }
@@ -186,9 +190,12 @@ func (t *stdioTransport) pid() int {
 
 func (t *stdioTransport) setProtocolVersion(string) {}
 
-func waitFor(ch <-chan struct{}, d time.Duration) bool {
+func (t *stdioTransport) waitStopped(d time.Duration) bool {
 	select {
-	case <-ch:
+	case <-t.exited:
+		// Preserve each process-exit grace period, then join the waiter's
+		// bounded stderr grace and process-group cleanup before returning.
+		<-t.cleaned
 		return true
 	case <-time.After(d):
 		return false

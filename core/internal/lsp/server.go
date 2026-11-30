@@ -99,8 +99,10 @@ func startServer(spec Spec, root, bin string) (*server, error) {
 		return nil, err
 	}
 	cmd.WaitDelay = 2 * time.Second // a grandchild holding stderr must not hide the exit
-	s.c = newConn(stdout, stdin, s.onNotify, s.onRequest)
-	s.c.onStall = func() { killProcessGroup(cmd) }
+	s.c = newConn(stdout, stdin, connOptions{
+		onNotify: s.onNotify, onRequest: s.onRequest,
+		onStall: func() { killProcessGroup(cmd) },
+	})
 	go func() {
 		_ = cmd.Wait()
 		s.c.close()
@@ -347,6 +349,12 @@ func (s *server) stop() {
 		killProcessGroup(s.cmd)
 		<-s.exited
 	}
+	// The process waiter closes the connection before publishing exit, which
+	// releases initialize's RPC. Join its context cleanup and ready publication.
+	<-s.ready
+	// Wait has closed the process pipes, so blocked transport I/O can finish.
+	// Include reader callbacks and write helpers left behind by a stalled send.
+	s.c.wait()
 }
 
 func (s *server) stderrTail() string {

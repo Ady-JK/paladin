@@ -22,27 +22,29 @@ const (
 	maxTimeout     = 10 * time.Second
 	// readyWait bounds how long one edit waits for a server that is
 	// still starting (loading the project).
-	readyWait       = 10 * time.Second
-	idleAfter       = 10 * time.Minute
-	brokenFor       = time.Minute
-	maxReport       = 20
-	maxMessageRunes = 300
+	readyWait = 10 * time.Second
+	idleAfter = 10 * time.Minute
+	brokenFor = time.Minute
 )
 
 // Manager runs language servers for the agent.
 type Manager struct {
-	dataDir string
-	mu      sync.Mutex
-	servers map[string]*server
-	broken  map[string]brokenEntry
-	done    chan struct{}
-	once    sync.Once
+	dataDir    string
+	mu         sync.Mutex
+	servers    map[string]*server
+	broken     map[string]brokenEntry
+	done       chan struct{}
+	reaperDone chan struct{}
+	once       sync.Once
 	// closed is set by Close under mu; after it nothing starts.
 	closed bool
 	// warming counts Warm goroutines; ctx cancels them on Close.
 	warming sync.WaitGroup
 	ctx     context.Context
 	cancel  context.CancelFunc
+	// stopping includes broken, idle and replaced servers no longer in servers. Register
+	// removals under mu, before Close closes admission and starts waiting.
+	stopping sync.WaitGroup
 	// idle is idleAfter; tests shorten it.
 	idle time.Duration
 }
@@ -77,7 +79,7 @@ type ServerStatus struct {
 
 func NewManager(dataDir string) *Manager {
 	m := &Manager{dataDir: dataDir, servers: map[string]*server{}, broken: map[string]brokenEntry{},
-		done: make(chan struct{}), idle: idleAfter}
+		done: make(chan struct{}), reaperDone: make(chan struct{}), idle: idleAfter}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	go m.reap()
 	return m
@@ -140,19 +142,35 @@ func (m *Manager) get(spec Spec, root, bin string) (*server, error) {
 		return nil, err
 	}
 	delete(m.broken, k)
+	if old := m.servers[k]; old != nil {
+		// Exit can precede initialization and transport cleanup. Keep that
+		// work owned before the replacement takes over this project key.
+		m.stopping.Add(1)
+		go m.stopRemoved(old)
+	}
 	m.servers[k] = s
 	return s, nil
 }
 
-func (m *Manager) markBroken(spec Spec, root string, err error) {
+func (m *Manager) markBroken(s *server, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	k := key(spec.ID, root)
-	m.broken[k] = brokenEntry{err: err.Error(), until: time.Now().Add(brokenFor)}
-	if s := m.servers[k]; s != nil {
-		delete(m.servers, k)
-		go s.stop()
+	k := key(s.spec.ID, s.root)
+	// A late readiness failure belongs to this server, not a replacement
+	// installed at the same project key or a previously removed entry.
+	if m.servers[k] != s {
+		return
 	}
+	m.broken[k] = brokenEntry{err: err.Error(), until: time.Now().Add(brokenFor)}
+	m.stopping.Add(1)
+	delete(m.servers, k)
+	go m.stopRemoved(s)
+}
+
+// stopRemoved finishes cleanup registered under mu when a server leaves the map.
+func (m *Manager) stopRemoved(s *server) {
+	defer m.stopping.Done()
+	s.stop()
 }
 
 // Warm starts the server for path (if any) and opens the file, without
@@ -183,7 +201,7 @@ func (m *Manager) Warm(workspace, path string, trust func(string) bool) {
 		defer cancel()
 		if err := s.waitReady(ctx); err != nil {
 			if ctx.Err() == nil {
-				m.markBroken(spec, root, err)
+				m.markBroken(s, err)
 			}
 			return
 		}
@@ -223,10 +241,13 @@ func (m *Manager) diagnose(ctx context.Context, workspace, path string, text *st
 	}
 	rctx, cancel := context.WithTimeout(ctx, readyWait)
 	err = s.waitReady(rctx)
+	// Releasing our wait also sets Err; preserve whether the wait itself
+	// was interrupted before deciding whether the server actually failed.
+	waitContextErr := rctx.Err()
 	cancel()
 	if err != nil {
-		if ctx.Err() == nil && rctx.Err() == nil {
-			m.markBroken(spec, root, err)
+		if ctx.Err() == nil && waitContextErr == nil {
+			m.markBroken(s, err)
 		}
 		res.Timedout = true
 		return res
@@ -241,28 +262,7 @@ func (m *Manager) diagnose(ctx context.Context, workspace, path string, text *st
 		res.Timedout = true
 		return res
 	}
-	for _, d := range diags {
-		if d.Severity != SeverityError && d.Severity != 0 {
-			continue
-		}
-		res.Errors++
-		if len(res.Diagnostics) == maxReport {
-			continue
-		}
-		msg := strings.TrimSpace(d.Message)
-		if r := []rune(msg); len(r) > maxMessageRunes {
-			msg = string(r[:maxMessageRunes]) + "…"
-		}
-		res.Diagnostics = append(res.Diagnostics, tools.Diagnostic{
-			Line: d.Range.Start.Line + 1, Column: d.Range.Start.Character + 1,
-			Message: msg, Source: firstNonEmpty(d.Source, spec.ID), Code: codeText(d.Code),
-		})
-	}
-	sort.SliceStable(res.Diagnostics, func(i, j int) bool {
-		a, b := res.Diagnostics[i], res.Diagnostics[j]
-		return a.Line < b.Line || (a.Line == b.Line && a.Column < b.Column)
-	})
-	return res
+	return formatDiagnostics(spec.ID, diags)
 }
 
 func (m *Manager) timeout() time.Duration {
@@ -309,6 +309,7 @@ func (m *Manager) Status() []ServerStatus {
 
 // reap stops servers nobody used for a while.
 func (m *Manager) reap() {
+	defer close(m.reaperDone)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
@@ -333,14 +334,15 @@ func (m *Manager) stopIdle() {
 			delete(m.servers, k)
 		}
 	}
+	m.stopping.Add(len(stale))
 	m.mu.Unlock()
 	for _, s := range stale {
-		s.stop()
+		m.stopRemoved(s)
 	}
 }
 
-// Close stops every server and waits for warm-ups; the manager starts
-// nothing afterwards.
+// Close stops every server and joins warm-ups and the idle reaper; the manager
+// starts nothing afterwards.
 func (m *Manager) Close() {
 	m.once.Do(func() { close(m.done) })
 	m.cancel()
@@ -351,16 +353,16 @@ func (m *Manager) Close() {
 		all = append(all, s)
 		delete(m.servers, k)
 	}
+	m.stopping.Add(len(all))
 	m.mu.Unlock()
-	var wg sync.WaitGroup
 	for _, s := range all {
-		wg.Add(1)
-		go func() { defer wg.Done(); s.stop() }()
+		go m.stopRemoved(s)
 	}
-	wg.Wait()
+	m.stopping.Wait()
 	// A warm-up past get() holds a server that is now stopped; wait so
 	// none is still writing to it when Close returns.
 	m.warming.Wait()
+	<-m.reaperDone
 }
 
 type errString string
@@ -374,12 +376,4 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func codeText(raw []byte) string {
-	s := strings.Trim(strings.TrimSpace(string(raw)), `"`)
-	if s == "null" {
-		return ""
-	}
-	return s
 }

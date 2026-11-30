@@ -50,26 +50,44 @@ var errClosed = errors.New("lsp: connection closed")
 // onRequest answers server requests (nil result means null).
 type conn struct {
 	w         io.Writer
-	writeMu   sync.Mutex
+	writing   chan struct{}
 	mu        sync.Mutex
 	nextID    int
 	pending   map[int]chan message
 	closed    chan struct{}
 	closeOnce sync.Once
+	workers   sync.WaitGroup // reader and writes admitted under mu before close
 	onNotify  func(method string, params json.RawMessage)
 	onRequest func(method string, params json.RawMessage) any
 	// onStall runs when a write gave up because the server stopped reading
 	// (the owner kills the process).
-	onStall func()
+	onStall      func()
+	writeTimeout time.Duration
 }
 
-// writeTimeout bounds one write to the server; a variable so tests can
-// shorten it.
-var writeTimeout = 15 * time.Second
+const defaultWriteTimeout = 15 * time.Second
 
-func newConn(r io.Reader, w io.Writer, onNotify func(string, json.RawMessage), onRequest func(string, json.RawMessage) any) *conn {
-	c := &conn{w: w, pending: map[int]chan message{}, closed: make(chan struct{}), onNotify: onNotify, onRequest: onRequest}
-	go c.readLoop(bufio.NewReaderSize(r, 64*1024))
+type connOptions struct {
+	onNotify     func(string, json.RawMessage)
+	onRequest    func(string, json.RawMessage) any
+	onStall      func()
+	writeTimeout time.Duration // zero uses the production write bound
+}
+
+func newConn(r io.Reader, w io.Writer, opts connOptions) *conn {
+	timeout := opts.writeTimeout
+	if timeout == 0 {
+		timeout = defaultWriteTimeout
+	}
+	// A server may request a response immediately. Install every callback
+	// and the per-connection timeout before its reader can send anything.
+	c := &conn{w: w, writing: make(chan struct{}, 1), pending: map[int]chan message{}, closed: make(chan struct{}),
+		onNotify: opts.onNotify, onRequest: opts.onRequest, onStall: opts.onStall, writeTimeout: timeout}
+	c.workers.Add(1)
+	go func() {
+		defer c.workers.Done()
+		c.readLoop(bufio.NewReaderSize(r, 64*1024))
+	}()
 	return c
 }
 
@@ -77,28 +95,70 @@ func newConn(r io.Reader, w io.Writer, onNotify func(string, json.RawMessage), o
 // response channels are never closed, so the read loop can never send
 // into a closed one.
 func (c *conn) close() {
-	c.closeOnce.Do(func() { close(c.closed) })
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		close(c.closed)
+	})
+}
+
+// wait joins transport work after its owner has closed the process pipes.
+// close seals write registration under mu; it cannot join from the reader
+// itself or interrupt an arbitrary io.Reader/io.Writer supplied by a caller.
+func (c *conn) wait() {
+	<-c.closed
+	c.workers.Wait()
 }
 
 func (c *conn) send(m message) error {
+	return c.sendContext(context.Background(), m)
+}
+
+func (c *conn) sendContext(ctx context.Context, m message) error {
 	m.JSONRPC = "2.0"
 	body, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	select {
 	case <-c.closed:
 		return errClosed
 	default:
 	}
+	// Queued requests can leave before write admission without affecting the stream.
+	// Notifications and server replies retain their independent write lifetime.
+	select {
+	case <-c.closed:
+		return errClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	case c.writing <- struct{}{}:
+	}
+	defer func() { <-c.writing }()
+	c.mu.Lock()
+	select {
+	case <-c.closed:
+		c.mu.Unlock()
+		return errClosed
+	default:
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	c.workers.Add(1)
+	c.mu.Unlock()
 	frame := append([]byte(fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body))), body...)
-	// A server that stops reading fills the pipe and would hold writeMu, and
-	// every edit behind it, forever: give up, and retire the connection.
+	// Once admitted, a write keeps its existing completion bound: abandoning a
+	// partial frame on caller cancellation would corrupt later messages. A peer
+	// that stops reading is instead retired when the write bound expires.
 	errc := make(chan error, 1)
-	go func() { _, err := c.w.Write(frame); errc <- err }()
-	timer := time.NewTimer(writeTimeout)
+	go func() {
+		defer c.workers.Done()
+		_, err := c.w.Write(frame)
+		errc <- err
+	}()
+	timer := time.NewTimer(c.writeTimeout)
 	defer timer.Stop()
 	select {
 	case err := <-errc:
@@ -129,7 +189,7 @@ func (c *conn) call(ctx context.Context, method string, params, result any) erro
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}()
-	if err := c.send(message{ID: json.RawMessage(strconv.Itoa(id)), Method: method, Params: raw}); err != nil {
+	if err := c.sendContext(ctx, message{ID: json.RawMessage(strconv.Itoa(id)), Method: method, Params: raw}); err != nil {
 		return err
 	}
 	select {

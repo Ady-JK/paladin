@@ -16,9 +16,11 @@ import (
 // TestMain doubles as a fake language server: with PALADIN_FAKE_LSP=1
 // the test binary speaks LSP on stdio. Every line containing ERROR is
 // published as an error and WARN as a warning; FAKE_SILENT never
-// publishes and FAKE_INIT_FAIL fails initialize. FAKE_LOG names a file
+// publishes, FAKE_INIT_FAIL fails initialize, and FAKE_INIT_PENDING leaves
+// initialization unanswered while still processing shutdown. FAKE_LOG names a file
 // that gets "pid N" at start and "doc URI VERSION FIRSTLINE" for every
-// didOpen and didChange.
+// didOpen and didChange. FAKE_DIAGNOSTICS overrides the generated diagnostics
+// with a JSON array so report formatting can be checked through the transport.
 func TestMain(m *testing.M) {
 	if os.Getenv("PALADIN_FAKE_LSP") == "1" {
 		fakeServer()
@@ -49,6 +51,9 @@ func fakeServer() {
 		_ = json.Unmarshal(body, &m)
 		switch m.Method {
 		case "initialize":
+			if os.Getenv("FAKE_INIT_PENDING") == "1" {
+				continue
+			}
 			if os.Getenv("FAKE_INIT_FAIL") == "1" {
 				write(map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": map[string]any{"code": -32603, "message": "no project"}})
 				continue
@@ -102,6 +107,11 @@ func fakeServer() {
 				}
 				diags = append(diags, map[string]any{"severity": sev, "message": "bad: " + strings.TrimSpace(line),
 					"range": map[string]any{"start": map[string]int{"line": i, "character": col}, "end": map[string]int{"line": i, "character": col + 1}}})
+			}
+			if raw := os.Getenv("FAKE_DIAGNOSTICS"); raw != "" {
+				if err := json.Unmarshal([]byte(raw), &diags); err != nil {
+					os.Exit(2)
+				}
 			}
 			if diags == nil {
 				diags = []map[string]any{}
@@ -233,8 +243,13 @@ func TestAFailingServerIsMarkedAndSkipped(t *testing.T) {
 	if len(st) != 1 || st[0].State != "failed" || !strings.Contains(st[0].Error, "no project") {
 		t.Fatalf("status %+v", st)
 	}
+	if st[0].PID != 0 {
+		t.Fatalf("failed initialization left a server registered: %+v", st[0])
+	}
 	start := time.Now()
-	m.Diagnose(context.Background(), ws, path, nil)
+	if res := m.Diagnose(context.Background(), ws, path, nil); !res.Unavailable || res.Timedout || res.Server != "fake" {
+		t.Fatalf("a broken server was not skipped through its cooldown: %+v", res)
+	}
 	if time.Since(start) > 500*time.Millisecond {
 		t.Fatal("a broken server must not be retried on every edit")
 	}

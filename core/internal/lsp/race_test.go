@@ -32,7 +32,7 @@ func TestResponseDuringCloseDoesNotPanic(t *testing.T) {
 	for range 200 {
 		toServer, fromClient := io.Pipe()
 		fromServer, toClient := io.Pipe()
-		c := newConn(fromServer, fromClient, nil, nil)
+		c := newConn(fromServer, fromClient, connOptions{})
 		// The "server" answers every request at once.
 		go func() {
 			r := bufio.NewReader(toServer)
@@ -70,7 +70,7 @@ func TestResponseDuringCloseDoesNotPanic(t *testing.T) {
 func TestDuplicateResponseDoesNotBlockReads(t *testing.T) {
 	fromServer, toClient := io.Pipe()
 	got := make(chan string, 1)
-	c := newConn(fromServer, io.Discard, func(method string, _ json.RawMessage) { got <- method }, nil)
+	c := newConn(fromServer, io.Discard, connOptions{onNotify: func(method string, _ json.RawMessage) { got <- method }})
 	defer c.close()
 	frame := func(v any) {
 		body, _ := json.Marshal(v)

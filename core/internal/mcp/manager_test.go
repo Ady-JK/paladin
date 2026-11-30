@@ -541,3 +541,54 @@ func TestRemoveServerUnknownNameFails(t *testing.T) {
 		t.Fatal("removing an unknown server must fail")
 	}
 }
+
+// The scope and folder choose which mcp.json is read, written or removed from,
+// so every method that takes them must refuse an unknown scope, or a folder
+// scope with no folder, before touching any file.
+func TestManagerRefusesAnUnknownScopeOrAFolderScopeWithoutAFolder(t *testing.T) {
+	m, dataDir, _ := newTestManager(t, nil)
+	folder := t.TempDir()
+	valid := `{"mcpServers":{}}`
+	cases := []struct {
+		name, scope, folder, want string
+	}{
+		{"unknown scope", "etc", folder, "unknown scope"},
+		{"traversal scope", "../global", folder, "unknown scope"},
+		{"empty scope", "", folder, "unknown scope"},
+		{"folder scope without a folder", ScopeFolder, "", "needs a folder"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := m.Config(tc.scope, tc.folder); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Config: %v, want %q", err, tc.want)
+			}
+			if err := m.SetConfig(tc.scope, tc.folder, valid); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("SetConfig: %v, want %q", err, tc.want)
+			}
+			if err := m.SetEnabled(tc.scope, tc.folder, "x", false); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("SetEnabled: %v, want %q", err, tc.want)
+			}
+			if err := m.RemoveServer(tc.scope, tc.folder, "x"); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("RemoveServer: %v, want %q", err, tc.want)
+			}
+			// Restart finds a running server by key and reads no file, so it
+			// refuses an unknown server rather than the scope.
+			if err := m.Restart(tc.scope, tc.folder, "x"); err == nil {
+				t.Error("Restart of an unknown server succeeded")
+			}
+			add := []NamedServer{{Name: "x", Config: ServerConfig{Command: "true"}}}
+			if err := m.AddServers(tc.scope, tc.folder, add, false); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("AddServers: %v, want %q", err, tc.want)
+			}
+		})
+	}
+	if err := m.Trust("", true, "anything"); err == nil || !strings.Contains(err.Error(), "needs a folder") {
+		t.Errorf("Trust without a folder: %v", err)
+	}
+	if _, err := os.Stat(GlobalPath(dataDir)); err == nil {
+		t.Error("a refused call wrote the global config")
+	}
+	if _, err := os.Stat(FolderPath(folder)); err == nil {
+		t.Error("a refused call wrote the folder config")
+	}
+}

@@ -94,6 +94,12 @@ type Manager struct {
 	closed  bool
 	servers map[serverKey]*server
 	cfgErrs map[string]string
+	// closing tracks restart and removal cleanup after clients are detached.
+	// Register under mu so Close cannot miss cleanup already in progress.
+	closing sync.WaitGroup
+	// serverWork counts connection setup and tool-refresh resource work,
+	// excluding status callbacks, which may themselves wait for Close.
+	serverWork sync.WaitGroup
 }
 
 // NewManager reads configs from dataDir (and folders as sessions use
@@ -415,6 +421,9 @@ func (m *Manager) Restart(scope, folder, name string) error {
 	m.syncScope(scope, folder)
 	m.mu.Lock()
 	s := m.servers[serverKey{scope, folder, name}]
+	if s != nil && s.runnable() {
+		m.closing.Add(1)
+	}
 	m.mu.Unlock()
 	if s == nil {
 		return fmt.Errorf("no MCP server %q", name)
@@ -422,35 +431,55 @@ func (m *Manager) Restart(scope, folder, name string) error {
 	if !s.runnable() {
 		return fmt.Errorf("MCP server %q is %s", name, s.status().State)
 	}
-	s.reset()
+	m.resetConnection(s)
 	s.ensure()
 	return nil
+}
+
+// resetConnection completes restart cleanup registered under mu before detachment.
+func (m *Manager) resetConnection(s *server) {
+	defer m.closing.Done()
+	s.reset()
 }
 
 // Close stops every server and waits for them to exit.
 func (m *Manager) Close() {
 	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return
+	var list []*server
+	if !m.closed {
+		m.closed = true
+		m.cancel()
+		list = make([]*server, 0, len(m.servers))
+		for _, s := range m.servers {
+			list = append(list, s)
+		}
+		m.servers = map[serverKey]*server{}
+		m.closing.Add(len(list))
 	}
-	m.closed = true
-	m.cancel()
-	list := make([]*server, 0, len(m.servers))
-	for _, s := range m.servers {
-		list = append(list, s)
-	}
-	m.servers = map[serverKey]*server{}
 	m.mu.Unlock()
-	var wg sync.WaitGroup
 	for _, s := range list {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.remove()
-		}()
+		go m.finishRemoval(s)
 	}
-	wg.Wait()
+	m.closing.Wait()
+	m.serverWork.Wait()
+}
+
+// beginServerWork seals registration with the same lock Close uses before waiting.
+// Callers may hold a server lock; manager code never takes that lock under mu.
+func (m *Manager) beginServerWork() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false
+	}
+	m.serverWork.Add(1)
+	return true
+}
+
+// finishRemoval completes cleanup registered under mu when an entry is removed.
+func (m *Manager) finishRemoval(s *server) {
+	defer m.closing.Done()
+	s.remove()
 }
 
 func (m *Manager) sync(folder string) {
@@ -505,9 +534,10 @@ func (m *Manager) syncScope(scope, folder string) {
 			}
 		}
 	}
+	m.closing.Add(len(stale) + len(removed))
 	m.mu.Unlock()
 	for _, s := range append(stale, removed...) {
-		go s.remove()
+		go m.finishRemoval(s)
 	}
 	for _, s := range removed {
 		st := s.status()
